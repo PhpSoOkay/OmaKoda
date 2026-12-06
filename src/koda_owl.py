@@ -28,16 +28,21 @@ from pathlib import Path
 
 BASE = Path(os.environ.get("KODA_OWL_BASE", str(Path.home() / ".local/share/koda-owl")))
 PROJECTS = Path(os.environ.get("KODA_OWL_PROJECTS", str(Path.home() / "projects")))
+CONFIG = Path(os.environ.get("KODA_OWL_CONFIG", str(Path.home() / ".config" / "koda-owl")))
 KODA = os.environ.get("KODA_OWL_KODA", "koda")
+DEFAULT_MODELS = ["koda-base", "koda-pro"]
 MAX_VIEW_BLOCKS = 200        # блоков в view.json
 LIVE_BLOCKS = 60             # блоков в current.json (его читает OWL)
 LIVE_TEXT = 4000             # символов на текстовый блок в current.json
-HISTORY_PAIRS = 20           # пар реплик в контекст
-HISTORY_MAX_CHARS = 14000    # общий лимит символов истории
+HISTORY_PAIRS = 20           # пар реплик в контекст чата
+HISTORY_MAX_CHARS = 14000    # общий лимит символов истории чата
+SCOPE_TURNS = 15             # чужих ходов в общий контекст области
+SCOPE_MAX_CHARS = 9000       # лимит общего контекста области
 WRITE_INTERVAL = 0.25        # троттлинг записи, сек
 
 CURRENT_ID = BASE / "current.id"
 CURRENT = BASE / "current.json"
+CONTEXT = BASE / "context"
 
 
 # ── утилиты ────────────────────────────────────────────────────────────
@@ -116,6 +121,139 @@ def project_name(path: str) -> str:
     except OSError:
         pass
     return ""
+
+
+# ── модели ─────────────────────────────────────────────────────────────
+
+def models_config() -> dict:
+    cfg = load_json(CONFIG / "models.json", {}) or {}
+    models = cfg.get("models")
+    if not isinstance(models, list) or not models:
+        models = list(DEFAULT_MODELS)
+    models = [str(m) for m in models if str(m).strip()]
+    default = str(cfg.get("default") or "").strip() or (models[0] if models else "koda-base")
+    return {"models": models, "default": default}
+
+def cmd_models() -> list:
+    return models_config()["models"]
+
+def effective_model(meta: dict) -> str:
+    return (meta.get("model") or "").strip() or models_config()["default"]
+
+def cmd_model(chat_id: str, model: str) -> dict:
+    d = chat_dir(chat_id)
+    meta = load_json(d / "meta.json")
+    if not meta:
+        return {"ok": False, "error": "нет такого чата"}
+    meta["model"] = model.strip()
+    meta["updated"] = now()
+    save_json(d / "meta.json", meta)
+    _patch_view(chat_id, model=effective_model(meta))
+    return {"ok": True, "model": effective_model(meta)}
+
+
+# ── общий контекст области (дома / проект) ────────────────────────────
+
+def scope_key(meta: dict) -> str:
+    proj = (meta.get("project") or "").strip()
+    safe = safe_dirname(proj) if proj else ""
+    return f"project-{safe}" if safe else "global"
+
+def scope_path(meta: dict) -> Path:
+    return CONTEXT / f"{scope_key(meta)}.jsonl"
+
+def scope_block(meta: dict, exclude_chat: str) -> str:
+    """Сжатая выжимка прошлых ходов других чатов той же области."""
+    records = []
+    for line in load_lines(scope_path(meta)):
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if r.get("chat") == exclude_chat:
+            continue
+        if r.get("user") and r.get("assistant"):
+            records.append(r)
+
+    parts = []
+    for r in records[-SCOPE_TURNS:]:
+        title = r.get("title") or "чат"
+        user = short(r.get("user", ""), 300)
+        assistant = short(r.get("assistant", ""), 500)
+        parts.append(f"[{title}] user: {user}\nassistant: {assistant}")
+
+    text = "\n\n".join(parts)
+    if len(text) > SCOPE_MAX_CHARS:
+        text = "…\n" + text[-SCOPE_MAX_CHARS:]
+    return text
+
+def scope_append(meta: dict, chat_id: str, user: str, assistant: str) -> None:
+    if not user.strip() or not assistant.strip():
+        return
+    append_lines(scope_path(meta), [{
+        "chat": chat_id,
+        "title": meta.get("title", ""),
+        "user": user.strip()[:1500],
+        "assistant": assistant.strip()[:3000],
+        "ts": now(),
+    }])
+
+def cmd_context(scope: str = "") -> dict:
+    """Содержимое общего контекста: "" — дома, иначе имя проекта."""
+    safe = safe_dirname(scope) if scope else ""
+    path = CONTEXT / (f"project-{safe}.jsonl" if safe else "global.jsonl")
+    records = []
+    for line in load_lines(path):
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+    return {"scope": scope or "global", "path": str(path), "turns": len(records),
+            "records": records[-20:]}
+
+def cmd_context_clear(scope: str = "") -> dict:
+    safe = safe_dirname(scope) if scope else ""
+    path = CONTEXT / (f"project-{safe}.jsonl" if safe else "global.jsonl")
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as e:
+        return {"cleared": False, "error": str(e)}
+    return {"cleared": True, "scope": scope or "global"}
+
+
+# ── удаление проекта ──────────────────────────────────────────────────
+
+def cmd_project_delete(name: str) -> dict:
+    """Папка проекта уходит в корзину; его чаты продолжают жить дома."""
+    p = project_path(name)
+    if not p or not p.is_dir():
+        return {"deleted": False, "error": "нет такого проекта"}
+    trash = BASE / "trash" / "projects"
+    trash.mkdir(parents=True, exist_ok=True)
+    dest = trash / f"{p.name}-{ts()}"
+    try:
+        shutil.move(str(p), str(dest))
+    except OSError as e:
+        return {"deleted": False, "error": str(e)}
+
+    detached = 0
+    prefix = str(p) + os.sep
+    for item in index_all():
+        cwd = str(item.get("cwd") or "")
+        if not (cwd == str(p) or cwd.startswith(prefix)):
+            continue
+        cid = item["id"]
+        d = chat_dir(cid)
+        meta = load_json(d / "meta.json", {}) or {}
+        meta["project"] = ""
+        meta["cwd"] = str(Path.home())
+        meta["detached"] = p.name
+        save_json(d / "meta.json", meta)
+        _patch_view(cid, project="", cwd=str(Path.home()))
+        index_upsert(cid, project="", cwd=str(Path.home()))
+        detached += 1
+
+    return {"deleted": True, "trash": str(dest), "chats": detached}
 
 def cmd_projects() -> list:
     """Существующие папки проектов, свежие сверху, с числом чатов."""
@@ -258,6 +396,7 @@ def cmd_new(title: str = "", project: str = "") -> dict:
         "updated": now(),
         "project": "",
         "cwd": str(Path.home()),
+        "model": "",
     }
     err = _ensure_project(project.strip(), meta)
     if err:
@@ -269,7 +408,8 @@ def cmd_new(title: str = "", project: str = "") -> dict:
     save_json(d / "meta.json", meta)
     save_json(d / "view.json", {
         "id": chat_id, "title": meta["title"], "project": meta["project"],
-        "cwd": meta["cwd"], "status": "idle", "running": False,
+        "cwd": meta["cwd"], "model": effective_model(meta),
+        "status": "idle", "running": False,
         "updated": now(), "started": 0, "tokens": 0, "turns": 0, "blocks": [],
     })
     (d / "history.jsonl").touch()
@@ -372,10 +512,12 @@ def cmd_view(chat_id: str) -> dict:
     view = load_json(chat_dir(chat_id) / "view.json", {}) or {}
     if view:
         view["blocks"] = normalize_blocks(view.get("blocks") or [])
+        meta = load_json(chat_dir(chat_id) / "meta.json", {}) or {}
         if not view.get("project"):
-            meta = load_json(chat_dir(chat_id) / "meta.json", {}) or {}
             view["project"] = meta.get("project", "")
             view["cwd"] = meta.get("cwd", "")
+        if not view.get("model"):
+            view["model"] = effective_model(meta)
     return view
 
 def cmd_history(chat_id: str) -> list:
@@ -411,8 +553,8 @@ def _spawn_worker(chat_id: str, d: Path) -> None:
 
 # ── воркер: один ход ───────────────────────────────────────────────────
 
-def build_context(d: Path) -> tuple[str, str]:
-    """Возвращает (история для системного промпта, текущий вопрос)."""
+def build_context(d: Path, meta: dict, chat_id: str) -> tuple[str, str, str]:
+    """Возвращает (история чата, общий контекст области, текущий вопрос)."""
     msgs = []
     for line in load_lines(d / "history.jsonl"):
         try:
@@ -422,23 +564,27 @@ def build_context(d: Path) -> tuple[str, str]:
         if m.get("kind") in ("user", "assistant") and m.get("text", "").strip():
             msgs.append(m)
 
-    current = ""
+    prompt = ""
     if msgs and msgs[-1]["kind"] == "user":
-        current = msgs[-1]["text"].strip()
+        prompt = msgs[-1]["text"].strip()
         msgs = msgs[:-1]
 
-    parts = []
-    for m in msgs[-(HISTORY_PAIRS * 2):]:
+    # --- история чата ---
+    chat_parts = []
+    for m in msgs[-HISTORY_PAIRS:]:
         role = "user" if m["kind"] == "user" else "assistant"
         text = m["text"].strip()
         if len(text) > 2000:
             text = text[:2000] + "…"
-        parts.append(f"{role}: {text}")
+        chat_parts.append(f"{role}: {text}")
+    chat_hist = "\n".join(chat_parts)
+    if len(chat_hist) > HISTORY_MAX_CHARS:
+        chat_hist = "…\n" + chat_hist[-HISTORY_MAX_CHARS:]
 
-    hist = "\n".join(parts)
-    if len(hist) > HISTORY_MAX_CHARS:
-        hist = "…\n" + hist[-HISTORY_MAX_CHARS:]
-    return hist, current
+    # --- общий контекст области (другие чаты) ---
+    scope = scope_block(meta, chat_id)
+
+    return chat_hist, scope, prompt
 
 
 class Turn:
@@ -484,17 +630,26 @@ class Turn:
         index_upsert(self.chat_id, status=status)
 
     def run(self) -> None:
-        hist, prompt = build_context(self.d)
+        chat_hist, scope_ctx, prompt = build_context(self.d, self.meta, self.chat_id)
         if not prompt:
             self.status("idle", False)
             return
 
+        model = effective_model(self.meta)
         cmd = [KODA, "-p", prompt, "--output-format", "stream-json",
                "--show-reasoning", "-y"]
-        if hist:
+        if model:
+            cmd += ["-m", model]
+
+        # Системный промпт: общий контекст области + история этого чата
+        sections = []
+        if scope_ctx:
+            sections.append("Контекст из других чатов этой области:\n" + scope_ctx)
+        if chat_hist:
+            sections.append("История этого чата:\n" + chat_hist)
+        if sections:
             cmd += ["--append-system-prompt",
-                    "Ниже — предыдущий диалог с пользователем. Продолжи его, "
-                    "отвечая на последнее сообщение.\n\n" + hist]
+                    "\n\n".join(sections) + "\n\nОтветь на последнее сообщение пользователя."]
 
         cwd = os.path.expanduser(self.meta.get("cwd") or "~")
         if not os.path.isdir(cwd):
@@ -538,6 +693,7 @@ class Turn:
         if text:
             append_lines(self.d / "history.jsonl",
                          [{"kind": "assistant", "text": text, "ts": now()}])
+            scope_append(self.meta, self.chat_id, prompt, text)
         self.status("idle", False)
         self.flush(force=True)
 
@@ -647,6 +803,20 @@ def main() -> None:
         print(json.dumps(cmd_list(), ensure_ascii=False))
     elif cmd == "projects":
         print(json.dumps(cmd_projects(), ensure_ascii=False))
+    elif cmd == "project-delete":
+        if len(args) < 2:
+            sys.exit("usage: koda-owl project-delete <имя>")
+        print(json.dumps(cmd_project_delete(args[1]), ensure_ascii=False))
+    elif cmd == "models":
+        print(json.dumps(cmd_models(), ensure_ascii=False))
+    elif cmd == "model":
+        if len(args) < 3:
+            sys.exit("usage: koda-owl model <chat_id> <модель>")
+        print(json.dumps(cmd_model(args[1], args[2]), ensure_ascii=False))
+    elif cmd == "context":
+        print(json.dumps(cmd_context(args[1] if len(args) > 1 else ""), ensure_ascii=False))
+    elif cmd == "context-clear":
+        print(json.dumps(cmd_context_clear(args[1] if len(args) > 1 else ""), ensure_ascii=False))
     elif cmd == "current":
         if len(args) < 2:
             sys.exit("usage: koda-owl current <chat_id>")

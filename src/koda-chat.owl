@@ -11,6 +11,10 @@ app "koda" {
   state projName = ""
   state pendingNew = false         // только что создали — открыть первым
   state menu = ""                  // id чата с открытым меню
+  state renameId = ""              // id чата, который переименовываем
+  state renameDraft = ""
+  state delProject = ""            // проект, ждущий подтверждения удаления
+  state modelMenu = false
   state err = ""
 
   source now = clock every 10s
@@ -18,6 +22,7 @@ app "koda" {
   // Список чатов и папок проектов.
   source idx = cmd("koda-owl list") json every 5s timeout 15s
   source projs = cmd("koda-owl projects") json every 20s timeout 15s
+  source models = cmd("koda-owl models") json every 10m timeout 15s
 
   // Мгновенный канал: бэкенд пишет сюда каждый блок, file() обновляется сам.
   source live = file("~/.local/share/koda-owl/current.json") json
@@ -256,27 +261,116 @@ app "koda" {
             }
 
             if menu == c.id {
-              Row {
-                gap: 16
-                padding: [8, 4, 0, 4]
+              Column {
+                gap: 8
                 fill: width
-                Text {
-                  text: "переименовать"
-                  style: small
-                  color: accent
-                  onTap: { open = c.id; menu = "rename" }
+                padding: [8, 4, 0, 4]
+
+                if renameId == c.id {
+                  Row {
+                    gap: 8
+                    align: center
+                    fill: width
+                    Input {
+                      weight: 1
+                      text: renameDraft
+                      underline: false
+                      focus: true
+                      onChange: renameDraft = value
+                      onSubmit: {
+                        run("koda-owl rename ${sh(c.id)} ${sh(value)}")
+                        renameId = ""
+                        renameDraft = ""
+                      }
+                    }
+                    Text {
+                      text: "ок"
+                      color: accent
+                      bold: true
+                      onTap: {
+                        run("koda-owl rename ${sh(c.id)} ${sh(renameDraft)}")
+                        renameId = ""
+                        renameDraft = ""
+                      }
+                    }
+                  }
                 }
-                Text {
-                  text: "удалить"
-                  style: small
-                  color: red
-                  onTap: { run("koda-owl delete ${sh(c.id)}"); menu = "" }
+
+                if delProject != "" {
+                  Column {
+                    gap: 6
+                    fill: width
+                    Text {
+                      text: "Удалить папку ~/projects/${delProject}? Она уйдёт в корзину, чаты останутся."
+                      style: small
+                      color: foreground
+                    }
+                    Row {
+                      gap: 14
+                      fill: width
+                      Text {
+                        text: "удалить проект"
+                        style: small
+                        color: red
+                        bold: true
+                        onTap: {
+                          run("koda-owl project-delete ${sh(delProject)}")
+                          delProject = ""
+                          menu = ""
+                        }
+                      }
+                      Text {
+                        text: "не удалять"
+                        style: small
+                        color: muted
+                        onTap: delProject = ""
+                      }
+                    }
+                  }
                 }
-                Text {
-                  text: "отмена"
-                  style: small
-                  color: muted
-                  onTap: menu = ""
+
+                Row {
+                  gap: 14
+                  fill: width
+                  Text {
+                    text: renameId == c.id ? "готово" : "переименовать"
+                    style: small
+                    color: accent
+                    onTap: {
+                      if renameId == c.id {
+                        renameId = ""
+                        renameDraft = ""
+                      } else {
+                        renameId = c.id
+                        renameDraft = c.title ?? ""
+                      }
+                    }
+                  }
+                  Text {
+                    text: "удалить чат"
+                    style: small
+                    color: red
+                    onTap: {
+                      run("koda-owl delete ${sh(c.id)}")
+                      menu = ""
+                      renameId = ""
+                      delProject = ""
+                    }
+                  }
+                  if (c.project ?? "") != "" && delProject == "" {
+                    Text {
+                      text: "удалить проект"
+                      style: small
+                      color: red
+                      onTap: delProject = c.project
+                    }
+                  }
+                  Text {
+                    text: "отмена"
+                    style: small
+                    color: muted
+                    onTap: { menu = ""; renameId = ""; delProject = "" }
+                  }
                 }
               }
             }
@@ -419,7 +513,7 @@ app "koda" {
         }
       }
 
-      // нижняя панель: ошибка / поле ввода
+      // нижняя панель: ошибка / модель / поле ввода
       if err != "" {
         Row {
           gap: 8
@@ -428,6 +522,73 @@ app "koda" {
           background: alpha(red, 0.12)
           Text { text: err; color: red; weight: 1; maxLines: 3 }
           Text { text: "✕"; color: muted; onTap: err = "" }
+        }
+      }
+
+      // Кнопка выбора модели — прямо над сообщением.
+      Row {
+        gap: 8
+        align: center
+        fill: width
+        padding: [12, 6, 12, 0]
+
+        Text {
+          text: "⚙ ${v.model ?? "koda-base"} ▾"
+          style: small
+          color: accent
+          padding: [6, 8]
+          radius: 8 * corners
+          border: 1
+          borderColor: border
+          onTap: modelMenu = !modelMenu
+        }
+
+        if running {
+          Text { text: "отвечает…"; style: small; color: muted }
+        }
+
+        Popup {
+          visible: modelMenu
+          position: above
+          onDismiss: modelMenu = false
+          width: 260
+          gap: 0
+
+          Text { text: "модель ответа"; style: small; color: muted; padding: [10, 8] }
+
+          for m in models ?? [] key m {
+            Row {
+              gap: 8
+              align: center
+              fill: width
+              padding: [10, 8]
+              onTap: {
+                run("koda-owl model ${sh(open)} ${sh(m)}")
+                modelMenu = false
+              }
+              Text {
+                text: m == (v.model ?? "koda-base") ? "●" : ""
+                color: accent
+                width: 12
+              }
+              Text {
+                text: m
+                color: m == (v.model ?? "koda-base") ? accent : foreground
+                weight: 1
+              }
+            }
+          }
+
+          Spacer { height: 1; fill: width; background: border }
+
+          Input {
+            placeholder: "своя модель…"
+            underline: false
+            onSubmit: {
+              run("koda-owl model ${sh(open)} ${sh(value)}")
+              modelMenu = false
+            }
+          }
         }
       }
 
