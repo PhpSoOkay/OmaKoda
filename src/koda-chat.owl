@@ -1,0 +1,349 @@
+app "koda" {
+  meta { owl: 12 }
+
+  // ── состояние ───────────────────────────────────────────────────────
+  state open = "" persist          // id открытого чата, "" = список
+  state draft = ""
+  state thinking = false
+  state busy = false               // отправлено, но воркер ещё не поднялся
+  state newTitle = ""
+  state creating = false
+  state menu = ""                  // id чата с открытым меню
+  state err = ""
+
+  source now = clock every 10s
+
+  // Список чатов и лента открытого — командой: file() не принимает путь-значение.
+  source idx = cmd("koda-owl list") json timeout 15s
+  source view = cmd(open == "" ? "true" : "koda-owl view ${sh(open)}") json timeout 15s
+
+  let chats = sortBy(idx ?? [], c => -(c.updated ?? 0))
+  let blocks = reverse(view.blocks ?? [])
+  let running = busy || (view.running ?? false)
+  let title = open == "" ? "koda" : view.title ?? "koda"
+
+  title: title
+  back: open != ""
+  onBack: { open = ""; menu = "" }
+  edge: true
+
+  asset logo = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2Ij4KPHJlY3Qgd2lkdGg9IjI1NiIgaGVpZ2h0PSIyNTYiIHJ4PSI1NiIgZmlsbD0iIzI0MjgzQiIvPgo8cmVjdCB4PSI3MCIgeT0iNTgiIHdpZHRoPSIxMjgiIGhlaWdodD0iMTY0IiByeD0iMTQiIGZpbGw9IiMxNjE2MUUiIGZpbGwtb3BhY2l0eT0iMC41Ii8+CjxyZWN0IHg9IjY0IiB5PSI1MCIgd2lkdGg9IjEyOCIgaGVpZ2h0PSIxNjQiIHJ4PSIxNCIgZmlsbD0iI0Y0RTNBMSIvPgo8cGF0aCBkPSJNNjQgNjRhMTQgMTQgMCAwIDEgMTQtMWhhMTBhMTQgMTQgMCAwIDEgMTQgMXYxOEg2NHoiIGZpbGw9IiNFMEFGNjgiLz4KPHBhdGggZD0iTTg2IDExMmg4NE04NiAxNDBoODRNOCAxNjhoNTIiIHN0cm9rZT0iI0I4QTQ2QSIgc3Ryb2tlLXdpZHRoPSIxMCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjxwYXRoIGQ9Ik0xNjQgMTkybDI4IDQwLTI4IDQwIiBmaWxsPSIjN0FBM0Y3IiBmaWxsLW9wYWNpdHk9IjAuNyIvPgo8L3N2Zz4="
+  icon: logo
+
+  // Пока воркер не написал первый блок, крутим свой индикатор.
+  when running { thinking = true }
+  on view { if (view.running ?? false) == false { thinking = false; busy = false } }
+
+  // ── список чатов ────────────────────────────────────────────────────
+  if open == "" {
+    Column {
+      gap: 0
+      padding: [12, 0, 12, 0]
+
+      Row {
+        gap: 8
+        align: center
+        padding: [4, 10, 10, 10]
+        fill: width
+        Text {
+          text: creating ? "название чата" : "чаты"
+          style: title
+          weight: 1
+        }
+        if !creating {
+          Text {
+            text: "+ новый"
+            color: accent
+            padding: [8, 6]
+            onTap: { creating = true; newTitle = "" }
+          }
+        }
+      }
+
+      if creating {
+        Row {
+          gap: 8
+          align: center
+          padding: [0, 8, 8, 8]
+          fill: width
+          Input {
+            weight: 1
+            text: newTitle
+            placeholder: "название (можно оставить пустым)"
+            underline: false
+            focus: true
+            onChange: newTitle = value
+            onSubmit: {
+              run("koda-owl new ${sh(newTitle)}")
+              creating = false
+            }
+          }
+          Text {
+            text: "создать"
+            color: accent
+            onTap: {
+              run("koda-owl new ${sh(newTitle)}")
+              creating = false
+            }
+          }
+        }
+      }
+
+      if len(chats) == 0 && !creating {
+        Column {
+          gap: 6
+          align: center
+          padding: [0, 60, 0, 60]
+          fill: width
+          Text { text: "пока нет чатов"; color: muted; align: "center" }
+          Text { text: "нажмите «+ новый» сверху"; style: small; color: muted; align: "center" }
+        }
+      }
+
+      Column {
+        gap: 0
+        weight: 1
+        scroll: true
+        for c in chats key c.id {
+          Column {
+            gap: 2
+            fill: width
+            padding: [12, 10]
+            radius: 8 * corners
+            background: menu == c.id ? alpha(accent, 0.10) : transparent
+            onTap: { open = c.id; menu = "" }
+            onLongPress: menu = menu == c.id ? "" : c.id
+
+            Row {
+              gap: 8
+              align: center
+              fill: width
+              Text {
+                text: c.title ?? "чат"
+                weight: 1
+                maxLines: 1
+                color: foreground
+              }
+              if c.status == "error" {
+                Text { text: "ошибка"; style: small; color: red }
+              } else if c.status == "thinking" {
+                Text { text: "…"; style: small; color: accent }
+              }
+              Text { text: fmtAgo(c.updated ?? 0, now); style: small; color: muted }
+            }
+
+            if c.preview != "" {
+              Text { text: c.preview; style: small; color: muted; maxLines: 1 }
+            }
+
+            if menu == c.id {
+              Row {
+                gap: 16
+                padding: [8, 4, 0, 4]
+                fill: width
+                Text {
+                  text: "переименовать"
+                  style: small
+                  color: accent
+                  onTap: { open = c.id; menu = "rename" }
+                }
+                Text {
+                  text: "удалить"
+                  style: small
+                  color: red
+                  onTap: { run("koda-owl delete ${sh(c.id)}"); menu = "" }
+                }
+                Text {
+                  text: "отмена"
+                  style: small
+                  color: muted
+                  onTap: menu = ""
+                }
+              }
+            }
+          }
+        }
+      }
+      Spacer { height: screenInset }
+    }
+  }
+
+  // ── лента чата ──────────────────────────────────────────────────────
+  else {
+    Column {
+      gap: 0
+      fill: width
+
+      Column {
+        gap: 10
+        weight: 1
+        scroll: true
+        lazy: true
+        reverse: true
+        padding: [12, 10, 12, 10]
+        fill: width
+
+        if len(blocks) == 0 && !running {
+          Column {
+            gap: 6
+            align: center
+            padding: [0, 50, 0, 50]
+            fill: width
+            Text { text: "спросите что-нибудь"; color: muted; align: "center" }
+          }
+        }
+
+        for b in blocks key b.id {
+          if b.kind == "user" {
+            Row {
+              fill: width
+              justify: "end"
+              Column {
+                gap: 0
+                padding: [10, 7]
+                radius: 12 * corners
+                background: alpha(accent, 0.18)
+                fill: width
+                Text { text: b.text ?? ""; color: foreground }
+              }
+            }
+          }
+
+          if b.kind == "content" {
+            Row {
+              fill: width
+              justify: "start"
+              Column {
+                gap: 0
+                padding: [10, 7]
+                radius: 12 * corners
+                background: alpha(surface, 0.7)
+                fill: width
+                Text { text: b.text ?? ""; color: foreground }
+              }
+            }
+          }
+
+          if b.kind == "thought" {
+            Row {
+              gap: 6
+              align: top
+              fill: width
+              padding: [0, 0, 0, 4]
+              Text { text: "💭"; style: small }
+              Text {
+                text: b.text ?? ""
+                style: small
+                color: muted
+                italic: true
+                weight: 1
+                maxLines: 8
+              }
+            }
+          }
+
+          if b.kind == "tool" {
+            Row {
+              gap: 6
+              align: center
+              fill: width
+              padding: [0, 0, 0, 4]
+              Text {
+                text: b.state == "running" ? "⚙" : b.state == "err" ? "✕" : "✓"
+                style: small
+                color: b.state == "running" ? yellow : b.state == "err" ? red : green
+              }
+              Text { text: b.name ?? "tool"; style: small; color: muted; bold: true }
+              Text { text: b.summary ?? ""; style: small; color: muted; weight: 1; maxLines: 2 }
+            }
+          }
+
+          if b.kind == "error" {
+            Row {
+              gap: 6
+              fill: width
+              Text { text: "⚠"; color: red }
+              Text { text: b.text ?? ""; color: red; weight: 1; maxLines: 6 }
+            }
+          }
+
+          if b.kind == "notice" {
+            Text { text: b.text ?? ""; style: small; color: muted; fill: width }
+          }
+        }
+
+        if thinking && running {
+          Row {
+            gap: 8
+            align: center
+            fill: width
+            Text { text: "•"; color: accent }
+            Text { text: view.status == "thinking" ? "koda думает…" : "отвечает…"; style: small; color: muted }
+          }
+        }
+      }
+
+      // нижняя панель: остановка / ошибка / поле ввода
+      if err != "" {
+        Row {
+          gap: 8
+          fill: width
+          padding: [10, 6]
+          background: alpha(red, 0.12)
+          Text { text: err; color: red; weight: 1; maxLines: 3 }
+          Text { text: "✕"; color: muted; onTap: err = "" }
+        }
+      }
+
+      Row {
+        gap: 8
+        align: center
+        fill: width
+        padding: [12, 8, 12, 8 + screenInset]
+        border: 1
+        borderColor: border
+        background: alpha(background, 0.95)
+
+        if running {
+          Text {
+            text: "⏹ стоп"
+            color: red
+            padding: [6, 4]
+            onTap: { run("koda-owl stop ${sh(open)}"); busy = false }
+          }
+        }
+
+        Input {
+          weight: 1
+          text: draft
+          clear: true
+          underline: false
+          placeholder: running ? "koda отвечает…" : "спросить koda…"
+          onChange: draft = value
+          onSubmit: {
+            if !running && trim(value) != "" {
+              busy = true
+              thinking = true
+              run("koda-owl send ${sh(open)} ${sh(value)}")
+            }
+          }
+        }
+
+        if !running && trim(draft) != "" {
+          Text {
+            text: "↑"
+            color: accent
+            bold: true
+            padding: [8, 6]
+            onTap: {
+              busy = true
+              thinking = true
+              run("koda-owl send ${sh(open)} ${sh(draft)}")
+              draft = ""
+            }
+          }
+        }
+      }
+    }
+  }
+}
