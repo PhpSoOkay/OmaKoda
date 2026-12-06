@@ -42,7 +42,11 @@ koda-owl projects                      # папки проектов с числ
 koda-owl project-delete "лендинг"      # папка в корзину, чаты остаются дома
 koda-owl list
 koda-owl send <chat_id> "Привет!"
+koda-owl current <chat_id>             # показать ленту (открыть чат)
 koda-owl view <chat_id>
+koda-owl history <chat_id>
+koda-owl rename <chat_id> "Новое имя"
+koda-owl delete <chat_id>
 koda-owl stop <chat_id>
 koda-owl models                        # доступные модели
 koda-owl model <chat_id> koda-pro      # модель для чата
@@ -61,15 +65,13 @@ koda-owl context-clear                 # очистить контекст об�
 После каждого хода туда пишется пара «вопрос — краткий ответ». При новом вопросе в промпт добавляются
 последние 15 ходов других чатов той же области (до 9 КБ) и история текущего чата (20 пар, до 14 КБ).
 
-Корень проектов меняется переменной `KODA_OWL_PROJECTS` (по умолчанию `~/projects`).
-
 Имена папок нормализуются: `Мой проект` → `Мой-проект`, слэши и `..` не дают выйти за корень проектов.
 
 OWL-приложение: откроется в app drawer Omalauncher как «koda» с иконкой.
 
 **Требования:**
-- Omalauncher (OWL 12+)
-- Koda CLI (`koda` в PATH)
+- Omalauncher (OWL 24+, проверено на 30) с установленным Linux
+- Koda CLI (`koda` в PATH), авторизованный
 - Python 3.8+, стандартная библиотека
 
 **Как это работает:**
@@ -87,5 +89,32 @@ OWL-приложение: откроется в app drawer Omalauncher как «
 - `thought` — рассуждения: подряд идущие чанки склеиваются, рисуются курсивом без пузыря
 - `tool_request`/`tool_result` — действия: одна строка с иконкой статуса (⚙ выполняется / ✓ готово / ✕ ошибка)
 - `normalize_blocks()` склеивает соседние `content` при чтении, поэтому чаты, записанные старыми версиями, тоже выглядят корректно
+
+**Документация** (`docs/`):
+
+| Файл | О чём |
+|---|---|
+| [index.md](docs/index.md) | обзор и с чего начать |
+| [architecture.md](docs/architecture.md) | как всё устроено и почему именно так |
+| [backend.md](docs/backend.md) | команды, функции и форматы `koda_owl.py` |
+| [owl-app.md](docs/owl-app.md) | состояния, источники и разметка `koda-chat.owl` |
+| [data-model.md](docs/data-model.md) | где и в каком виде лежат данные |
+| [operations.md](docs/operations.md) | установка, обновление, диагностика |
+| [findings.md](docs/findings.md) | проверенные ограничения CLI и OWL, исправленные баги |
+
+**Разработка:**
+
+```bash
+python3 -m py_compile src/koda_owl.py                            # синтаксис бэкенда
+cd ~/.config/omalauncher/widgets && owl-check koda-chat.owl      # OWL компилируется + превью
+
+tests/test_send.sh       # отправка и появление блоков в ленте
+tests/test_stream.sh     # реальное время, ровно один пузырь ответа на ход
+tests/test_context.sh    # общий контекст дома vs изоляция проекта
+tests/test_model.sh      # флаг -m реально уходит в процесс koda
+tests/status.sh <id>     # состояние чата, pid, worker.log, история
+tests/preview_menu.sh    # PNG-превью меню чата (переименование, удаление)
+tests/cleanup.sh         # удалить тестовые чаты, проекты и контекст
+```
 
 **Лицензия:** Boost Software License 1.0 (см. LICENSE)
