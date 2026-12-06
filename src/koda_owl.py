@@ -17,14 +17,17 @@ stdin koda принимает только сообщения type=user, поэ�
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 BASE = Path(os.environ.get("KODA_OWL_BASE", str(Path.home() / ".local/share/koda-owl")))
+PROJECTS = Path(os.environ.get("KODA_OWL_PROJECTS", str(Path.home() / "projects")))
 KODA = os.environ.get("KODA_OWL_KODA", "koda")
 MAX_VIEW_BLOCKS = 200        # блоков в view.json
 LIVE_BLOCKS = 60             # блоков в current.json (его читает OWL)
@@ -78,6 +81,63 @@ def append_lines(path: Path, items: list) -> None:
 
 def chat_dir(chat_id: str) -> Path:
     return BASE / "chats" / chat_id
+
+def safe_dirname(name: str) -> str:
+    """Имя папки проекта из названия: без путей и опасных символов."""
+    name = unicodedata.normalize("NFKC", str(name)).strip()
+    name = re.sub(r"[/\\\0:*?\"<>|~\x00-\x1f]", " ", name)
+    name = re.sub(r"\s+", "-", name)
+    name = name.strip(".- ")[:60]
+    if name in ("", ".", ".."):
+        return ""
+    return name
+
+def project_path(name: str) -> Path | None:
+    """Путь проекта по имени; None, если имя недопустимо."""
+    safe = safe_dirname(name)
+    if not safe:
+        return None
+    root = PROJECTS.resolve()
+    path = (root / safe).resolve()
+    # защита от выхода за корень проектов
+    if path == root or root not in path.parents:
+        return None
+    return path
+
+def project_name(path: str) -> str:
+    """Имя проекта по cwd: последний компонент под корнем проектов, иначе ""."""
+    if not path:
+        return ""
+    try:
+        p = Path(path).expanduser().resolve()
+        root = PROJECTS.resolve()
+        if p != root and root in p.parents:
+            return str(p.relative_to(root)).replace("/", " / ")
+    except OSError:
+        pass
+    return ""
+
+def cmd_projects() -> list:
+    """Существующие папки проектов, свежие сверху, с числом чатов."""
+    counts = {}
+    for item in index_all():
+        proj = item.get("project") or ""
+        if proj:
+            counts[proj] = counts.get(proj, 0) + 1
+    out = []
+    try:
+        entries = [d for d in PROJECTS.iterdir() if d.is_dir() and not d.name.startswith(".")]
+    except OSError:
+        return out
+    for d in entries:
+        try:
+            mtime = int(d.stat().st_mtime)
+        except OSError:
+            mtime = 0
+        out.append({"name": d.name, "path": str(d),
+                    "chats": counts.get(d.name, 0), "updated": mtime})
+    out.sort(key=lambda p: -p["updated"])
+    return out[:50]
 
 def alive(pid: int) -> bool:
     """Живой ли ещё наш воркер (а не переиспользованный pid)."""
@@ -144,6 +204,18 @@ def index_upsert(chat_id: str, **fields) -> None:
     items.sort(key=lambda i: i.get("updated", 0), reverse=True)
     save_json(index_path(), items)
 
+def _ensure_project(project: str | None, meta: dict) -> dict | None:
+    """Создаёт папку проекта, возвращает cwd или None при ошибке."""
+    if not project:
+        meta["cwd"] = str(Path.home())
+        return None
+    p = project_path(project)
+    if not p:
+        return {"error": f"недопустимое имя проекта: {project}"}
+    p.mkdir(parents=True, exist_ok=True)
+    meta["cwd"] = str(p)
+    return None
+
 def index_remove(chat_id: str) -> None:
     save_json(index_path(), [i for i in index_all() if i.get("id") != chat_id])
 
@@ -176,24 +248,33 @@ def _sync_current(chat_id: str, view: dict) -> None:
 
 # ── команды ────────────────────────────────────────────────────────────
 
-def cmd_new(title: str = "") -> dict:
+def cmd_new(title: str = "", project: str = "") -> dict:
     chat_id = f"{ts()}-{os.urandom(3).hex()}"
     d = chat_dir(chat_id)
-    d.mkdir(parents=True, exist_ok=True)
     meta = {
         "id": chat_id,
         "title": title.strip() or "Новый чат",
         "created": now(),
         "updated": now(),
+        "project": "",
         "cwd": str(Path.home()),
     }
+    err = _ensure_project(project.strip(), meta)
+    if err:
+        return err
+    if meta["cwd"] != str(Path.home()):
+        meta["project"] = project_name(meta["cwd"])
+
+    d.mkdir(parents=True, exist_ok=True)
     save_json(d / "meta.json", meta)
     save_json(d / "view.json", {
-        "id": chat_id, "title": meta["title"], "status": "idle", "running": False,
+        "id": chat_id, "title": meta["title"], "project": meta["project"],
+        "cwd": meta["cwd"], "status": "idle", "running": False,
         "updated": now(), "started": 0, "tokens": 0, "turns": 0, "blocks": [],
     })
     (d / "history.jsonl").touch()
-    index_upsert(chat_id, title=meta["title"], status="idle")
+    index_upsert(chat_id, title=meta["title"], status="idle",
+                 project=meta["project"], cwd=meta["cwd"])
     return meta
 
 def cmd_list() -> list:
@@ -226,7 +307,7 @@ def cmd_send(chat_id: str, text: str) -> dict:
         meta["title"] = short(text, 60)
         meta["updated"] = now()
         save_json(d / "meta.json", meta)
-        index_upsert(chat_id, title=meta["title"])
+        index_upsert(chat_id, title=meta["title"], project=meta.get("project", ""), cwd=meta.get("cwd", ""))
 
     block = {"id": f"u-{ts()}-{os.urandom(2).hex()}", "kind": "user", "text": text, "ts": now()}
     append_lines(d / "history.jsonl", [block])
@@ -235,13 +316,14 @@ def cmd_send(chat_id: str, text: str) -> dict:
     blocks = normalize_blocks(view.get("blocks") or [])
     blocks.append(block)
     view.update({
-        "id": chat_id, "title": meta["title"], "status": "thinking", "running": True,
+        "id": chat_id, "title": meta["title"], "project": meta.get("project", ""),
+        "status": "thinking", "running": True,
         "updated": now(), "started": now(), "blocks": blocks[-MAX_VIEW_BLOCKS:],
     })
     save_json(d / "view.json", view)
     _sync_current(chat_id, view)
     index_upsert(chat_id, status="thinking", preview=short(text, 80),
-                 title=meta["title"])
+                 title=meta["title"], project=meta.get("project", ""))
 
     _spawn_worker(chat_id, d)
     return block
@@ -290,6 +372,10 @@ def cmd_view(chat_id: str) -> dict:
     view = load_json(chat_dir(chat_id) / "view.json", {}) or {}
     if view:
         view["blocks"] = normalize_blocks(view.get("blocks") or [])
+        if not view.get("project"):
+            meta = load_json(chat_dir(chat_id) / "meta.json", {}) or {}
+            view["project"] = meta.get("project", "")
+            view["cwd"] = meta.get("cwd", "")
     return view
 
 def cmd_history(chat_id: str) -> list:
@@ -554,9 +640,13 @@ def main() -> None:
     cmd = args[0]
 
     if cmd == "new":
-        print(json.dumps(cmd_new(args[1] if len(args) > 1 else ""), ensure_ascii=False))
+        title = args[1] if len(args) > 1 else ""
+        project = args[2] if len(args) > 2 else ""
+        print(json.dumps(cmd_new(title, project), ensure_ascii=False))
     elif cmd == "list":
         print(json.dumps(cmd_list(), ensure_ascii=False))
+    elif cmd == "projects":
+        print(json.dumps(cmd_projects(), ensure_ascii=False))
     elif cmd == "current":
         if len(args) < 2:
             sys.exit("usage: koda-owl current <chat_id>")

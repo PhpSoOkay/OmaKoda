@@ -1,5 +1,5 @@
 app "koda" {
-  meta { owl: 12 }
+  meta { owl: 24 }
 
   // ── состояние ───────────────────────────────────────────────────────
   state open = "" persist          // id открытого чата, "" = список
@@ -7,13 +7,17 @@ app "koda" {
   state busy = false               // отправлено, воркер ещё не поднялся
   state newTitle = ""
   state creating = false
+  state projMode = false           // false = чат дома, true = в проекте
+  state projName = ""
+  state pendingNew = false         // только что создали — открыть первым
   state menu = ""                  // id чата с открытым меню
   state err = ""
 
   source now = clock every 10s
 
-  // Список чатов.
+  // Список чатов и папок проектов.
   source idx = cmd("koda-owl list") json every 5s timeout 15s
+  source projs = cmd("koda-owl projects") json every 20s timeout 15s
 
   // Мгновенный канал: бэкенд пишет сюда каждый блок, file() обновляется сам.
   source live = file("~/.local/share/koda-owl/current.json") json
@@ -22,6 +26,7 @@ app "koda" {
   source viewCmd = cmd(open == "" ? "true" : "koda-owl view ${sh(open)}") json every 5s timeout 15s
 
   let chats = sortBy(idx ?? [], c => -(c.updated ?? 0))
+  let projects = projs ?? []
   let v = open == "" ? {} : (live.id ?? "") == open ? live : (viewCmd.id ?? "") == open ? viewCmd : {}
   let blocks = reverse(v.blocks ?? [])
   let running = busy || (v.running ?? false)
@@ -41,6 +46,14 @@ app "koda" {
   on open first { if open != "" { run("koda-owl current ${sh(open)}") } }
   // Страховка от залипшего busy, если отправка не дошла.
   every 15s { busy = false }
+  // Созданный чат приходит в индексе первым — сразу открываем его.
+  on idx {
+    if pendingNew && len(chats) > 0 {
+      pendingNew = false
+      open = chats[0].id
+      run("koda-owl current ${sh(chats[0].id)}")
+    }
+  }
 
   // ── список чатов ────────────────────────────────────────────────────
   if open == "" {
@@ -69,29 +82,117 @@ app "koda" {
       }
 
       if creating {
-        Row {
+        Column {
           gap: 8
-          align: center
-          padding: [0, 8, 8, 8]
+          padding: [0, 8, 10, 8]
           fill: width
+          border: 1
+          borderColor: border
+          radius: 10 * corners
+
           Input {
-            weight: 1
             text: newTitle
-            placeholder: "название (можно оставить пустым)"
+            placeholder: "название чата (можно оставить пустым)"
             underline: false
             focus: true
             onChange: newTitle = value
             onSubmit: {
-              run("koda-owl new ${sh(newTitle)}")
+              if projMode && trim(projName) != "" {
+                run("koda-owl new ${sh(newTitle)} ${sh(projName)}")
+              } else {
+                run("koda-owl new ${sh(newTitle)}")
+              }
+              pendingNew = true
               creating = false
             }
           }
-          Text {
-            text: "создать"
-            color: accent
-            onTap: {
-              run("koda-owl new ${sh(newTitle)}")
-              creating = false
+
+          // Где будет жить чат: домашняя папка или папка проекта.
+          Row {
+            gap: 6
+            align: center
+            fill: width
+            Text {
+              text: "⌂ дома"
+              style: small
+              color: projMode ? muted : accent
+              bold: !projMode
+              padding: [6, 4]
+              onTap: projMode = false
+            }
+            Text {
+              text: "▸ в проекте"
+              style: small
+              color: projMode ? accent : muted
+              bold: projMode
+              padding: [6, 4]
+              onTap: projMode = true
+            }
+          }
+
+          if projMode {
+            Input {
+              text: projName
+              placeholder: "имя проекта — папка создастся сама"
+              underline: false
+              onChange: projName = value
+            }
+
+            if len(projects) > 0 {
+              Column {
+                gap: 4
+                fill: width
+                Text { text: "или выбери существующий"; style: small; color: muted }
+                Row {
+                  gap: 6
+                  scroll: true
+                  fill: width
+                  for p in projects key p.name {
+                    Text {
+                      text: "${p.name}${(p.chats ?? 0) > 0 ? " · ${p.chats}" : ""}"
+                      style: small
+                      color: projName == p.name ? accent : foreground
+                      padding: [8, 5]
+                      radius: 8 * corners
+                      background: projName == p.name ? alpha(accent, 0.14) : alpha(surface, 0.6)
+                      onTap: projName = p.name
+                    }
+                  }
+                }
+              }
+            }
+
+            if trim(projName) != "" {
+              Text {
+                text: "папка: ~/projects/${replace(replace(trim(projName), " ", "-"), "/", "-")}"
+                style: small
+                color: muted
+              }
+            }
+          }
+
+          Row {
+            gap: 12
+            align: center
+            fill: width
+            Text {
+              text: "создать"
+              color: accent
+              bold: true
+              onTap: {
+                if projMode && trim(projName) != "" {
+                  run("koda-owl new ${sh(newTitle)} ${sh(projName)}")
+                } else {
+                  run("koda-owl new ${sh(newTitle)}")
+                }
+                pendingNew = true
+                creating = false
+              }
+            }
+            Text {
+              text: "отмена"
+              color: muted
+              onTap: { creating = false; projMode = false; projName = "" }
             }
           }
         }
@@ -140,6 +241,16 @@ app "koda" {
               Text { text: fmtAgo(c.updated ?? 0, now); style: small; color: muted }
             }
 
+            if (c.project ?? "") != "" {
+              Row {
+                gap: 4
+                align: center
+                fill: width
+                Text { text: "▸"; style: small; color: accent }
+                Text { text: c.project; style: small; color: accent; maxLines: 1; weight: 1 }
+              }
+            }
+
             if c.preview != "" {
               Text { text: c.preview; style: small; color: muted; maxLines: 1 }
             }
@@ -181,6 +292,18 @@ app "koda" {
     Column {
       gap: 0
       fill: width
+
+      // Где работает агент.
+      if (v.cwd ?? "") != "" {
+        Row {
+          gap: 5
+          align: center
+          fill: width
+          padding: [12, 3, 12, 3]
+          Text { text: (v.project ?? "") != "" ? "▸" : "⌂"; style: small; color: muted }
+          Text { text: v.cwd; style: small; color: muted; maxLines: 1; weight: 1 }
+        }
+      }
 
       Column {
         gap: 10
