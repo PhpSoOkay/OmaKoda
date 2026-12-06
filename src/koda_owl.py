@@ -42,6 +42,7 @@ WRITE_INTERVAL = 0.25        # троттлинг записи, сек
 
 CURRENT_ID = BASE / "current.id"
 CURRENT = BASE / "current.json"
+LAST_ERROR = BASE / "last_error.json"
 CONTEXT = BASE / "context"
 
 
@@ -70,6 +71,10 @@ def save_json(path: Path, data) -> None:
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
     tmp.replace(path)
+
+def report_error(cmd: str, error: str) -> None:
+    """Записать ошибку в last_error.json — OWL читает её через file()."""
+    save_json(LAST_ERROR, {"ts": now(), "cmd": cmd, "error": short(error, 400)})
 
 def load_lines(path: Path) -> list:
     try:
@@ -458,7 +463,8 @@ def cmd_send(chat_id: str, text: str) -> dict:
     view.update({
         "id": chat_id, "title": meta["title"], "project": meta.get("project", ""),
         "status": "thinking", "running": True,
-        "updated": now(), "started": now(), "blocks": blocks[-MAX_VIEW_BLOCKS:],
+        "updated": now(), "started": now(), "steps": 0, "elapsed": 0,
+        "blocks": blocks[-MAX_VIEW_BLOCKS:],
     })
     save_json(d / "view.json", view)
     _sync_current(chat_id, view)
@@ -545,6 +551,7 @@ def _spawn_worker(chat_id: str, d: Path) -> None:
     except OSError as e:
         _patch_view(chat_id, status="error", running=False)
         index_upsert(chat_id, status="error")
+        report_error("send", f"не удалось запустить воркер: {e}")
         (d / "worker.log").open("ab").write(f"spawn failed: {e}\n".encode())
         return
     (d / "pid").write_text(str(proc.pid))
@@ -604,6 +611,7 @@ class Turn:
         self.assistant_text = []
         self.tokens = 0
         self.turns = 0
+        self.steps = 0              # tool-блоков за ход
         self.error = ""
 
     # запись с троттлингом + мгновенный канал
@@ -616,6 +624,10 @@ class Turn:
         self.view["updated"] = now()
         self.view["tokens"] = self.tokens
         self.view["turns"] = self.turns
+        self.view["steps"] = self.steps
+        started = self.view.get("started") or 0
+        if started:
+            self.view["elapsed"] = now() - started
         save_json(self.d / "view.json", self.view)
         _sync_current(self.chat_id, self.view)
 
@@ -722,6 +734,7 @@ class Turn:
                 "state": "running", "ts": now(),
             }
             self.tools[call_id] = block
+            self.steps += 1
             self.add(block)
 
         elif etype == "tool_result":
@@ -787,6 +800,13 @@ class Turn:
 
 # ── CLI ────────────────────────────────────────────────────────────────
 
+def _emit(cmd: str, result) -> None:
+    """Напечатать результат; ошибку продублировать в last_error.json."""
+    if isinstance(result, dict) and result.get("error"):
+        report_error(cmd, str(result["error"]))
+    print(json.dumps(result, ensure_ascii=False))
+
+
 def main() -> None:
     args = sys.argv[1:]
     if not args:
@@ -798,41 +818,41 @@ def main() -> None:
     if cmd == "new":
         title = args[1] if len(args) > 1 else ""
         project = args[2] if len(args) > 2 else ""
-        print(json.dumps(cmd_new(title, project), ensure_ascii=False))
+        _emit(cmd, cmd_new(title, project))
     elif cmd == "list":
-        print(json.dumps(cmd_list(), ensure_ascii=False))
+        _emit(cmd, cmd_list())
     elif cmd == "projects":
-        print(json.dumps(cmd_projects(), ensure_ascii=False))
+        _emit(cmd, cmd_projects())
     elif cmd == "project-delete":
         if len(args) < 2:
             sys.exit("usage: koda-owl project-delete <имя>")
-        print(json.dumps(cmd_project_delete(args[1]), ensure_ascii=False))
+        _emit(cmd, cmd_project_delete(args[1]))
     elif cmd == "models":
-        print(json.dumps(cmd_models(), ensure_ascii=False))
+        _emit(cmd, cmd_models())
     elif cmd == "model":
         if len(args) < 3:
             sys.exit("usage: koda-owl model <chat_id> <модель>")
-        print(json.dumps(cmd_model(args[1], args[2]), ensure_ascii=False))
+        _emit(cmd, cmd_model(args[1], args[2]))
     elif cmd == "context":
-        print(json.dumps(cmd_context(args[1] if len(args) > 1 else ""), ensure_ascii=False))
+        _emit(cmd, cmd_context(args[1] if len(args) > 1 else ""))
     elif cmd == "context-clear":
-        print(json.dumps(cmd_context_clear(args[1] if len(args) > 1 else ""), ensure_ascii=False))
+        _emit(cmd, cmd_context_clear(args[1] if len(args) > 1 else ""))
     elif cmd == "current":
         if len(args) < 2:
             sys.exit("usage: koda-owl current <chat_id>")
-        print(json.dumps(cmd_current(args[1]), ensure_ascii=False))
+        _emit(cmd, cmd_current(args[1]))
     elif cmd == "send":
         if len(args) < 3:
             sys.exit("usage: koda-owl send <chat_id> <text>")
-        print(json.dumps(cmd_send(args[1], args[2]), ensure_ascii=False))
+        _emit(cmd, cmd_send(args[1], args[2]))
     elif cmd == "stop":
-        print(json.dumps(cmd_stop(args[1]), ensure_ascii=False))
+        _emit(cmd, cmd_stop(args[1]))
     elif cmd == "delete":
-        print(json.dumps(cmd_delete(args[1]), ensure_ascii=False))
+        _emit(cmd, cmd_delete(args[1]))
     elif cmd == "rename":
-        print(json.dumps(cmd_rename(args[1], args[2] if len(args) > 2 else ""), ensure_ascii=False))
+        _emit(cmd, cmd_rename(args[1], args[2] if len(args) > 2 else ""))
     elif cmd == "view":
-        print(json.dumps(cmd_view(args[1]), ensure_ascii=False))
+        _emit(cmd, cmd_view(args[1]))
     elif cmd == "history":
         for line in cmd_history(args[1]):
             print(line)

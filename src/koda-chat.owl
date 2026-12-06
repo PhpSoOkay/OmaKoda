@@ -16,13 +16,22 @@ app "koda" {
   state delProject = ""            // проект, ждущий подтверждения удаления
   state modelMenu = false
   state err = ""
+  state query = ""                 // поиск по чатам
+  state chatFilter = ""            // "" | run | err | proj | home
+  state delChat = ""               // чат, ждущий подтверждения удаления
+  state openTool = ""              // tool-блок с раскрытым display
+  state openThought = ""           // развёрнутый блок рассуждений
 
   source now = clock every 10s
 
   // Список чатов и папок проектов.
-  source idx = cmd("koda-owl list") json every 5s timeout 15s
+  // index.json пишет бэкенд при любом изменении — file() обновляет список мгновенно.
+  source idx = file("~/.local/share/koda-owl/index.json") json
   source projs = cmd("koda-owl projects") json every 20s timeout 15s
   source models = cmd("koda-owl models") json every 10m timeout 15s
+
+  // Ошибки команд: бэкенд пишет last_error.json, мы читаем его через file().
+  source lastErr = file("~/.local/share/koda-owl/last_error.json") json
 
   // Мгновенный канал: бэкенд пишет сюда каждый блок, file() обновляется сам.
   source live = file("~/.local/share/koda-owl/current.json") json
@@ -32,14 +41,24 @@ app "koda" {
 
   let chats = sortBy(idx ?? [], c => -(c.updated ?? 0))
   let projects = projs ?? []
+  let q = lower(trim(query))
+  let shown = chats.filter(c =>
+    (chatFilter == "" ? true
+      : chatFilter == "run" ? c.status == "thinking"
+      : chatFilter == "err" ? c.status == "error"
+      : chatFilter == "proj" ? (c.project ?? "") != ""
+      : (c.project ?? "") == "") &&
+    (q == "" ? true
+      : contains(lower(c.title ?? ""), q) || contains(lower(c.preview ?? ""), q) || contains(lower(c.project ?? ""), q)))
   let v = open == "" ? {} : (live.id ?? "") == open ? live : (viewCmd.id ?? "") == open ? viewCmd : {}
   let blocks = reverse(v.blocks ?? [])
   let running = busy || (v.running ?? false)
   let title = open == "" ? "koda" : v.title ?? "koda"
+  let metrics = (v.tokens ?? 0) > 0 || (v.elapsed ?? 0) > 0
 
   title: title
   back: open != ""
-  onBack: { open = ""; menu = "" }
+  onBack: { open = ""; menu = ""; query = ""; chatFilter = ""; openTool = ""; openThought = "" }
   edge: true
 
   asset logo = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2Ij4KPHJlY3Qgd2lkdGg9IjI1NiIgaGVpZ2h0PSIyNTYiIHJ4PSI1NiIgZmlsbD0iIzI0MjgzQiIvPgo8cmVjdCB4PSI3MCIgeT0iNTgiIHdpZHRoPSIxMjgiIGhlaWdodD0iMTY0IiByeD0iMTQiIGZpbGw9IiMxNjE2MUUiIGZpbGwtb3BhY2l0eT0iMC41Ii8+CjxyZWN0IHg9IjY0IiB5PSI1MCIgd2lkdGg9IjEyOCIgaGVpZ2h0PSIxNjQiIHJ4PSIxNCIgZmlsbD0iI0Y0RTNBMSIvPgo8cGF0aCBkPSJNNjQgNjRhMTQgMTQgMCAwIDEgMTQtMTRoMTAwYTE0IDE0IDAgMCAxIDE0IDE0djE4SDY0eiIgZmlsbD0iI0UwQUY2OCIvPgo8cGF0aCBkPSJNODYgMTEyaDg0TTg2IDE0MGg4NE04NiAxNjhoNTIiIHN0cm9rZT0iI0I4QTM2QSIgc3Ryb2tlLXdpZHRoPSIxMCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjxnIHRyYW5zZm9ybT0icm90YXRlKDQ1IDE3OCAxNjgpIj4KPHJlY3QgeD0iMTY0IiB5PSI4OCIgd2lkdGg9IjI4IiBoZWlnaHQ9IjEwNCIgcng9IjQiIGZpbGw9IiM3QUEyRjciLz4KPHJlY3QgeD0iMTY0IiB5PSI4OCIgd2lkdGg9IjEwIiBoZWlnaHQ9IjEwNCIgZmlsbD0iI0E5QzFGRiIvPgo8cmVjdCB4PSIxNjQiIHk9Ijc2IiB3aWR0aD0iMjgiIGhlaWdodD0iMTgiIHJ4PSI0IiBmaWxsPSIjRjc3NjhFIi8+CjxwYXRoIGQ9Ik0xNjQgMTkyaDI4bC0xNCAyNnoiIGZpbGw9IiNGMEQyQjAiLz4KPC9nPgo8L3N2Zz4="
@@ -47,6 +66,9 @@ app "koda" {
 
   // Воркер завершился — снимаем локальный «busy».
   on live { if (live.running ?? false) == false { busy = false } }
+  // Ошибка любой команды бэкенда (send/new/model/rename/…) — показываем баннер.
+  // На первое прочтение файла триггер не срабатывает — старая ошибка не всплывёт.
+  on lastErr { err = lastErr.error ?? "" }
   // После перезапуска лаунчера открытый чат снова становится текущим.
   on open first { if open != "" { run("koda-owl current ${sh(open)}") } }
   // Страховка от залипшего busy, если отправка не дошла.
@@ -82,6 +104,54 @@ app "koda" {
             color: accent
             padding: [8, 6]
             onTap: { creating = true; newTitle = "" }
+          }
+        }
+      }
+
+      // Ошибка последней команды бэкенда — видна и в списке.
+      if err != "" {
+        Row {
+          gap: 8
+          fill: width
+          padding: [8, 10]
+          background: alpha(red, 0.12)
+          Text { text: err; color: red; weight: 1; maxLines: 3 }
+          Text { text: "✕"; color: muted; onTap: err = "" }
+        }
+      }
+
+      // Поиск и быстрые фильтры.
+      if !creating && len(chats) > 0 {
+        Column {
+          gap: 6
+          fill: width
+          padding: [0, 10, 8, 10]
+
+          Input {
+            text: query
+            placeholder: "поиск по названию, проекту, вопросу…"
+            underline: false
+            onChange: query = value
+          }
+
+          Row {
+            gap: 6
+            scroll: true
+            fill: width
+            for f in [["", "все"], ["run", "… отвечает"], ["err", "! ошибки"], ["proj", "▸ проекты"], ["home", "⌂ дома"]] key f[0] {
+              Text {
+                text: f[1]
+                style: small
+                color: chatFilter == f[0] ? accent : muted
+                bold: chatFilter == f[0]
+                padding: [6, 8]
+                radius: 8 * corners
+                background: chatFilter == f[0] ? alpha(accent, 0.14) : transparent
+                border: 1
+                borderColor: chatFilter == f[0] ? accent : border
+                onTap: chatFilter = chatFilter == f[0] ? "" : f[0]
+              }
+            }
           }
         }
       }
@@ -214,19 +284,36 @@ app "koda" {
         }
       }
 
+      if len(chats) > 0 && len(shown) == 0 {
+        Column {
+          gap: 6
+          align: center
+          padding: [0, 40, 0, 40]
+          fill: width
+          Text { text: "ничего не найдено"; color: muted; align: "center" }
+          Text {
+            text: "измени запрос или фильтр"
+            style: small
+            color: muted
+            align: "center"
+            onTap: { query = ""; chatFilter = "" }
+          }
+        }
+      }
+
       Column {
         gap: 0
         weight: 1
         scroll: true
-        for c in chats key c.id {
+        for c in shown key c.id {
           Column {
             gap: 2
             fill: width
             padding: [12, 10]
             radius: 8 * corners
             background: menu == c.id ? alpha(accent, 0.10) : transparent
-            onTap: { open = c.id; menu = ""; run("koda-owl current ${sh(c.id)}") }
-            onLongPress: menu = menu == c.id ? "" : c.id
+            onTap: { open = c.id; menu = ""; delChat = ""; openTool = ""; openThought = ""; run("koda-owl current ${sh(c.id)}") }
+            onLongPress: { menu = menu == c.id ? "" : c.id; delChat = ""; delProject = "" }
 
             Row {
               gap: 8
@@ -329,6 +416,41 @@ app "koda" {
                   }
                 }
 
+                if delChat == c.id {
+                  Column {
+                    gap: 6
+                    fill: width
+                    Text {
+                      text: "Удалить чат «${c.title ?? "чат"}» вместе с историей?"
+                      style: small
+                      color: foreground
+                    }
+                    Row {
+                      gap: 14
+                      fill: width
+                      Text {
+                        text: "удалить чат"
+                        style: small
+                        color: red
+                        bold: true
+                        onTap: {
+                          run("koda-owl delete ${sh(c.id)}")
+                          menu = ""
+                          delChat = ""
+                          renameId = ""
+                          delProject = ""
+                        }
+                      }
+                      Text {
+                        text: "не удалять"
+                        style: small
+                        color: muted
+                        onTap: delChat = ""
+                      }
+                    }
+                  }
+                }
+
                 Row {
                   gap: 14
                   fill: width
@@ -346,15 +468,12 @@ app "koda" {
                       }
                     }
                   }
-                  Text {
-                    text: "удалить чат"
-                    style: small
-                    color: red
-                    onTap: {
-                      run("koda-owl delete ${sh(c.id)}")
-                      menu = ""
-                      renameId = ""
-                      delProject = ""
+                  if delChat == "" {
+                    Text {
+                      text: "удалить чат"
+                      style: small
+                      color: red
+                      onTap: delChat = c.id
                     }
                   }
                   if (c.project ?? "") != "" && delProject == "" {
@@ -369,7 +488,7 @@ app "koda" {
                     text: "отмена"
                     style: small
                     color: muted
-                    onTap: { menu = ""; renameId = ""; delProject = "" }
+                    onTap: { menu = ""; renameId = ""; delProject = ""; delChat = "" }
                   }
                 }
               }
@@ -462,13 +581,14 @@ app "koda" {
             }
           }
 
-          // Рассуждения: комментарий без пузыря.
+          // Рассуждения: комментарий без пузыря, по тапу разворачивается.
           if b.kind == "thought" && trim(b.text ?? "") != "" {
             Row {
               gap: 6
               align: top
               fill: width
               padding: [0, 0, 0, 4]
+              onTap: openThought = openThought == b.id ? "" : b.id
               Text { text: "💭"; style: small }
               Text {
                 text: b.text ?? ""
@@ -476,25 +596,46 @@ app "koda" {
                 color: muted
                 italic: true
                 weight: 1
-                maxLines: 16
+                maxLines: openThought == b.id ? 1000 : 3
+              }
+              if len(trim(b.text ?? "")) > 120 {
+                Text { text: openThought == b.id ? "▲" : "▼"; style: small; color: muted }
               }
             }
           }
 
-          // Действия: строка-комментарий.
+          // Действия: строка-комментарий; по тапу показывает display.
           if b.kind == "tool" {
-            Row {
-              gap: 6
-              align: center
+            Column {
+              gap: 2
               fill: width
               padding: [0, 0, 0, 4]
-              Text {
-                text: b.state == "running" ? "⚙" : b.state == "err" ? "✕" : "✓"
-                style: small
-                color: b.state == "running" ? yellow : b.state == "err" ? red : green
+              Row {
+                gap: 6
+                align: center
+                fill: width
+                Text {
+                  text: b.state == "running" ? "⚙" : b.state == "err" ? "✕" : "✓"
+                  style: small
+                  color: b.state == "running" ? yellow : b.state == "err" ? red : green
+                }
+                Text { text: b.name ?? "tool"; style: small; color: muted; bold: true }
+                Text { text: b.summary ?? ""; style: small; color: muted; weight: 1; maxLines: 2 }
+                if (b.display ?? "") != "" {
+                  Text { text: openTool == b.id ? "▲" : "▼"; style: small; color: muted }
+                }
               }
-              Text { text: b.name ?? "tool"; style: small; color: muted; bold: true }
-              Text { text: b.summary ?? ""; style: small; color: muted; weight: 1; maxLines: 2 }
+              if openTool == b.id && (b.display ?? "") != "" {
+                Text {
+                  text: b.display
+                  style: small
+                  color: muted
+                  fill: width
+                  padding: [4, 6]
+                  radius: 6 * corners
+                  background: alpha(surface, 0.5)
+                }
+              }
             }
           }
 
@@ -545,6 +686,17 @@ app "koda" {
 
         if running {
           Text { text: "отвечает…"; style: small; color: muted }
+        }
+
+        // Итоги последнего хода: время, шаги, токены.
+        if metrics {
+          Text {
+            text: "${v.elapsed ?? 0}с · ${v.steps ?? 0} шаг. · ${v.tokens ?? 0} ток."
+            style: small
+            color: muted
+            weight: 1
+            maxLines: 1
+          }
         }
 
         Popup {

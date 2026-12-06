@@ -7,6 +7,7 @@
 ├── index.json                      список чатов
 ├── current.id                      id открытого чата
 ├── current.json                    лента открытого чата (читает OWL)
+├── last_error.json                 ошибка последней команды (читает OWL)
 ├── context/
 │   ├── global.jsonl                общая память домашних чатов
 │   └── project-<имя>.jsonl         общая память чатов проекта
@@ -23,6 +24,12 @@
 ```
 
 `<chat_id>` = `YYYYmmdd-HHMMSS-<6 hex>`, например `20261206-171447-d3cb10`.
+
+`last_error.json` = `{"ts": 0, "cmd": "send", "error": "агент ещё отвечает"}` —
+пишется при любой неудачной команде CLI (`_emit` в `main()`), читается OWL
+через `file()` и показывается баннером. На первое чтение файла триггер `on`
+не срабатывает, поэтому старая ошибка не всплывает после перезапуска
+лаунчера.
 
 ## Запись
 
@@ -46,9 +53,11 @@
 1. `new` → `chats/<id>/meta.json`, `view.json` (пустой), `history.jsonl`,
    запись в `index.json`.
 2. `send` → блок `user` в историю и ленту, `index.status = thinking`,
-   запуск воркера, `pid`.
-3. Воркер → блоки `thought`/`tool`/`content` в ленту, по завершении пара в
-   `history.jsonl` и `context/<scope>.jsonl`, `status = idle`, `pid` удаляется.
+   запуск воркера, `pid`; в `view.json` сбрасываются `steps` и `elapsed`.
+3. Воркер → блоки `thought`/`tool`/`content` в ленту; на каждом `flush`
+   обновляются `tokens`, `turns`, `steps`, `elapsed` (время от `started`);
+   по завершении пара в `history.jsonl` и `context/<scope>.jsonl`,
+   `status = idle`, `pid` удаляется.
 4. `current <id>` → `current.id` и `current.json` для этого чата.
 5. `delete` → остановка воркера, `shutil.rmtree(chats/<id>)`, удаление из индекса,
    очистка `current.*`, если удалили открытый.

@@ -42,6 +42,10 @@ koda-owl context-clear [проект]      очистить контекст о�
 koda-owl worker <chat_id>            внутреннее: один ход (запускается сам)
 ```
 
+Все команды печатают JSON через `_emit(cmd, result)`: если в результате есть
+поле `error`, оно дополнительно уходит в `last_error.json` — этот файл читает
+OWL и показывает ошибку баннером (stdout `run()` в OWL не читается).
+
 ## Функции
 
 ### Утилиты
@@ -51,6 +55,9 @@ koda-owl worker <chat_id>            внутреннее: один ход (за
   (важно: OWL может прочитать файл в любой момент; частично записанный JSON
   сломал бы ленту).
 - `load_lines/append_lines` — JSONL.
+- `report_error(cmd, error)` — пишет `last_error.json` (`{ts, cmd, error}`,
+  текст до 400 символов). OWL читает его через `file()` и показывает баннером,
+  поэтому ошибка доходит до UI даже у команд, чей stdout `run()` не читает.
 
 ### Проекты
 - `safe_dirname(name)` — нормализация имени папки: NFKC, замена `/\:*?"<>|~` и
@@ -109,12 +116,14 @@ koda-owl worker <chat_id>            внутреннее: один ход (за
   |---|---|
   | `thought` | `_thought()` — склейка в комментарий |
   | `content` | `_content()` — склейка в один пузырь ответа |
-  | `tool_request` | блок `tool` со статусом `running` |
+  | `tool_request` | блок `tool` со статусом `running`, `steps += 1` |
   | `tool_result` | статус `ok`/`err` + `display` |
   | `result` | токены, число ходов, ошибка при `is_error` |
   | `notice` | блок `notice` |
 - `_thought(text)` / `_content(text)` — см. architecture.md, «Склейка».
-- `flush(force)` — запись `view.json` + `current.json` с троттлингом.
+- `flush(force)` — запись `view.json` + `current.json` с троттлингом; на каждом
+  записе обновляет `tokens`, `turns`, `steps` (сколько tool-вызовов в ходе) и
+  `elapsed` (секунд от `started`).
 
 ## Форматы данных
 
@@ -141,10 +150,13 @@ koda-owl worker <chat_id>            внутреннее: один ход (за
   "status": "thinking|idle|error",
   "running": true,
   "updated": 1796566487, "started": 1796566487,
-  "tokens": 7293, "turns": 2,
+  "tokens": 7293, "turns": 2, "steps": 5, "elapsed": 41,
   "blocks": [ ... ]
 }
 ```
+`steps` — сколько tool-вызовов в текущем ходе, `elapsed` — секунды от `started`.
+Оба пишутся на каждом `flush`, поэтому UI показывает прогресс хода, а не только
+его итог.
 
 ### Блоки
 ```json
@@ -162,6 +174,13 @@ koda-owl worker <chat_id>            внутреннее: один ход (за
 ```json
 [{"id": "...", "title": "...", "preview": "...", "status": "idle",
   "updated": 0, "project": "...", "cwd": "..."}]
+```
+Пишется `index_upsert` на любом изменении чата, поэтому OWL читает его через
+`file()` — список обновляется мгновенно и без периодического `cmd`.
+
+### `last_error.json`
+```json
+{"ts": 1796566487, "cmd": "send", "error": "агент ещё отвечает"}
 ```
 
 ### `context/<scope>.jsonl`
