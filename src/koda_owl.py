@@ -3,9 +3,11 @@
 
 Хранит чаты в ~/.local/share/koda-owl:
   index.json              — список чатов
-  chats/<id>/meta.json    — заголовок, даты, сессия koda
-  chats/<id>/view.json    — то, что рисует OWL-приложение (лента блоков)
-  chats/<id>/history.jsonl— полная история диалога
+  current.id              — id чата, открытого в приложении
+  current.json            — его лента для мгновенного чтения (file() в OWL)
+  chats/<id>/meta.json    — заголовок, даты, cwd
+  chats/<id>/view.json    — полная лента блоков
+  chats/<id>/history.jsonl— история диалога
   chats/<id>/pid          — pid воркера, пока он работает
 
 Каждый ход — отдельный запуск `koda -p ... --append-system-prompt <история>`.
@@ -25,9 +27,14 @@ from pathlib import Path
 BASE = Path(os.environ.get("KODA_OWL_BASE", str(Path.home() / ".local/share/koda-owl")))
 KODA = os.environ.get("KODA_OWL_KODA", "koda")
 MAX_VIEW_BLOCKS = 200        # блоков в view.json
+LIVE_BLOCKS = 60             # блоков в current.json (его читает OWL)
+LIVE_TEXT = 4000             # символов на текстовый блок в current.json
 HISTORY_PAIRS = 20           # пар реплик в контекст
 HISTORY_MAX_CHARS = 14000    # общий лимит символов истории
-WRITE_INTERVAL = 0.25        # троттлинг записи view.json, сек
+WRITE_INTERVAL = 0.25        # троттлинг записи, сек
+
+CURRENT_ID = BASE / "current.id"
+CURRENT = BASE / "current.json"
 
 
 # ── утилиты ────────────────────────────────────────────────────────────
@@ -73,7 +80,7 @@ def chat_dir(chat_id: str) -> Path:
     return BASE / "chats" / chat_id
 
 def alive(pid: int) -> bool:
-    """Живой ли это ещё наш воркер (а не переиспользованный pid)."""
+    """Живой ли ещё наш воркер (а не переиспользованный pid)."""
     if not pid:
         return False
     try:
@@ -94,6 +101,28 @@ def worker_pid(d: Path) -> int:
     return 0
 
 
+# ── нормализация ленты ────────────────────────────────────────────────
+
+def normalize_blocks(blocks: list) -> list:
+    """Склеивает соседние content-блоки и выбрасывает пустые.
+
+    Так старые чаты, записанные до склейки чанков, выглядят как один
+    пузырь ответа, а не десяток обрывков.
+    """
+    out = []
+    for b in blocks:
+        if b.get("kind") == "content":
+            text = str(b.get("text", ""))
+            if not text.strip():
+                continue
+            if out and out[-1].get("kind") == "content":
+                out[-1] = dict(out[-1])
+                out[-1]["text"] = str(out[-1].get("text", "")) + text
+                continue
+        out.append(dict(b))
+    return out
+
+
 # ── индекс чатов ───────────────────────────────────────────────────────
 
 def index_path() -> Path:
@@ -104,18 +133,45 @@ def index_all() -> list:
     return idx if isinstance(idx, list) else []
 
 def index_upsert(chat_id: str, **fields) -> None:
-    idx = [i for i in index_all() if i.get("id") != chat_id]
-    prev = next((i for i in index_all() if i.get("id") == chat_id), {})
+    items = index_all()
+    prev = next((i for i in items if i.get("id") == chat_id), {})
+    items = [i for i in items if i.get("id") != chat_id]
     entry = {"id": chat_id, "title": "Чат", "preview": "", "status": "idle", "updated": now()}
     entry.update(prev)
     entry.update(fields)
     entry["updated"] = now()
-    idx.append(entry)
-    idx.sort(key=lambda i: i.get("updated", 0), reverse=True)
-    save_json(index_path(), idx)
+    items.append(entry)
+    items.sort(key=lambda i: i.get("updated", 0), reverse=True)
+    save_json(index_path(), items)
 
 def index_remove(chat_id: str) -> None:
     save_json(index_path(), [i for i in index_all() if i.get("id") != chat_id])
+
+
+# ── мгновенный канал current.json ─────────────────────────────────────
+
+def _compact(view: dict) -> dict:
+    """Лента для OWL: последние блоки, тексты укорочены, пустые убраны."""
+    v = dict(view)
+    blocks = normalize_blocks(view.get("blocks") or [])
+    blocks = blocks[-LIVE_BLOCKS:]
+    out = []
+    for b in blocks:
+        b = dict(b)
+        for key in ("text", "display", "summary"):
+            val = b.get(key)
+            if isinstance(val, str) and len(val) > LIVE_TEXT:
+                b[key] = val[:LIVE_TEXT] + "…"
+        out.append(b)
+    v["blocks"] = out
+    return v
+
+def _sync_current(chat_id: str, view: dict) -> None:
+    try:
+        if CURRENT_ID.exists() and CURRENT_ID.read_text(encoding="utf-8").strip() == chat_id:
+            save_json(CURRENT, _compact(view))
+    except OSError:
+        pass
 
 
 # ── команды ────────────────────────────────────────────────────────────
@@ -143,6 +199,15 @@ def cmd_new(title: str = "") -> dict:
 def cmd_list() -> list:
     return index_all()
 
+def cmd_current(chat_id: str) -> dict:
+    view = cmd_view(chat_id)
+    if not view:
+        return {"error": "нет такого чата"}
+    BASE.mkdir(parents=True, exist_ok=True)
+    CURRENT_ID.write_text(chat_id, encoding="utf-8")
+    save_json(CURRENT, _compact(view))
+    return {"current": chat_id}
+
 def cmd_send(chat_id: str, text: str) -> dict:
     text = text.strip()
     d = chat_dir(chat_id)
@@ -167,13 +232,14 @@ def cmd_send(chat_id: str, text: str) -> dict:
     append_lines(d / "history.jsonl", [block])
 
     view = load_json(d / "view.json", {}) or {}
-    blocks = view.get("blocks", [])
+    blocks = normalize_blocks(view.get("blocks") or [])
     blocks.append(block)
     view.update({
         "id": chat_id, "title": meta["title"], "status": "thinking", "running": True,
         "updated": now(), "started": now(), "blocks": blocks[-MAX_VIEW_BLOCKS:],
     })
     save_json(d / "view.json", view)
+    _sync_current(chat_id, view)
     index_upsert(chat_id, status="thinking", preview=short(text, 80),
                  title=meta["title"])
 
@@ -201,6 +267,12 @@ def cmd_delete(chat_id: str) -> dict:
     cmd_stop(chat_id)
     shutil.rmtree(d, ignore_errors=True)
     index_remove(chat_id)
+    try:
+        if CURRENT_ID.exists() and CURRENT_ID.read_text(encoding="utf-8").strip() == chat_id:
+            CURRENT_ID.unlink(missing_ok=True)
+            CURRENT.unlink(missing_ok=True)
+    except OSError:
+        pass
     return {"deleted": True}
 
 def cmd_rename(chat_id: str, title: str) -> dict:
@@ -215,7 +287,10 @@ def cmd_rename(chat_id: str, title: str) -> dict:
     return {"renamed": True}
 
 def cmd_view(chat_id: str) -> dict:
-    return load_json(chat_dir(chat_id) / "view.json", {}) or {}
+    view = load_json(chat_dir(chat_id) / "view.json", {}) or {}
+    if view:
+        view["blocks"] = normalize_blocks(view.get("blocks") or [])
+    return view
 
 def cmd_history(chat_id: str) -> list:
     return load_lines(chat_dir(chat_id) / "history.jsonl")
@@ -227,6 +302,7 @@ def _patch_view(chat_id: str, **fields) -> None:
     view.update(fields)
     view["updated"] = now()
     save_json(d / "view.json", view)
+    _sync_current(chat_id, view)
 
 
 def _spawn_worker(chat_id: str, d: Path) -> None:
@@ -290,14 +366,15 @@ class Turn:
         self.view.setdefault("blocks", [])
         self.proc = None
         self.last_write = 0.0
-        self.cur = None          # текущий thought/content блок
-        self.tools = {}          # call_id -> блок
+        self.thought_block = None   # текущая мысль (склеиваем подряд идущие)
+        self.content_block = None   # единственный пузырь ответа этого хода
+        self.tools = {}             # call_id -> блок
         self.assistant_text = []
         self.tokens = 0
         self.turns = 0
         self.error = ""
 
-    # запись view.json с троттлингом
+    # запись с троттлингом + мгновенный канал
     def flush(self, force: bool = False) -> None:
         t = time.time()
         if not force and t - self.last_write < WRITE_INTERVAL:
@@ -308,6 +385,7 @@ class Turn:
         self.view["tokens"] = self.tokens
         self.view["turns"] = self.turns
         save_json(self.d / "view.json", self.view)
+        _sync_current(self.chat_id, self.view)
 
     def add(self, block: dict) -> None:
         self.view["blocks"].append(block)
@@ -381,14 +459,13 @@ class Turn:
         etype = ev.get("type")
 
         if etype == "thought":
-            self.cur = self._append_stream("thought", ev.get("text", ""))
+            self._thought(ev.get("text", ""))
 
         elif etype == "content":
-            block = self._append_stream("content", ev.get("text", ""))
-            self.assistant_text.append(ev.get("text", ""))
+            self._content(ev.get("text", ""))
 
         elif etype == "tool_request":
-            self.cur = None
+            self.thought_block = None
             call_id = ev.get("call_id", "")
             name = ev.get("name", "tool")
             args = ev.get("args") or {}
@@ -424,35 +501,46 @@ class Turn:
             if ev.get("is_error"):
                 self.error = str(ev.get("error") or "ошибка")
                 self.add({"id": f"e-{ts()}", "kind": "error", "text": self.error, "ts": now()})
-            self.cur = None
+            self.thought_block = None
             self.flush(force=True)
 
         elif etype == "notice":
             self.add({"id": f"n-{ts()}", "kind": "notice",
                       "text": ev.get("text", ""), "ts": now()})
 
-    def _append_stream(self, kind: str, text: str) -> dict:
-        """Склеивает чанки одного типа, даже если между ними был другой тип.
+    def _thought(self, text: str) -> None:
+        """Подряд идущие чанки мысли — один комментарий."""
+        blocks = self.view["blocks"]
+        if self.thought_block is not None and self.thought_block in blocks:
+            self.thought_block["text"] += text
+        else:
+            self.thought_block = {
+                "id": f"th-{ts()}-{os.urandom(2).hex()}",
+                "kind": "thought", "text": text, "ts": now(),
+            }
+            blocks.append(self.thought_block)
+        self.flush()
 
-        Кода отдаёт ответ мелкими чанками, между которыми попадаются
-        thought-события; ответ при этом остаётся одним блоком.
-        """
-        if self.cur and self.cur.get("kind") == kind:
-            self.cur["text"] += text
-            self.flush()
-            return self.cur
-        if kind == "content":
-            blocks = self.view.get("blocks", [])
-            if blocks and blocks[-1].get("kind") == "content":
-                self.cur = blocks[-1]
-                self.cur["text"] += text
-                self.flush()
-                return self.cur
-        block = {"id": f"{kind[0]}-{ts()}-{os.urandom(2).hex()}",
-                 "kind": kind, "text": text, "ts": now()}
-        self.cur = block
-        self.add(block)
-        return block
+    def _content(self, text: str) -> None:
+        """Весь ответ хода — один пузырь, который растёт и держится внизу."""
+        self.assistant_text.append(text)
+        blocks = self.view["blocks"]
+        if self.content_block is None:
+            if not text.strip():
+                return          # ведущие переводы строк не создают пузырь
+            self.content_block = {
+                "id": f"c-{ts()}-{os.urandom(2).hex()}",
+                "kind": "content", "text": text, "ts": now(),
+            }
+            blocks.append(self.content_block)
+        else:
+            self.content_block["text"] += text
+            try:
+                blocks.remove(self.content_block)
+            except ValueError:
+                pass
+            blocks.append(self.content_block)
+        self.flush()
 
 
 # ── CLI ────────────────────────────────────────────────────────────────
@@ -469,6 +557,10 @@ def main() -> None:
         print(json.dumps(cmd_new(args[1] if len(args) > 1 else ""), ensure_ascii=False))
     elif cmd == "list":
         print(json.dumps(cmd_list(), ensure_ascii=False))
+    elif cmd == "current":
+        if len(args) < 2:
+            sys.exit("usage: koda-owl current <chat_id>")
+        print(json.dumps(cmd_current(args[1]), ensure_ascii=False))
     elif cmd == "send":
         if len(args) < 3:
             sys.exit("usage: koda-owl send <chat_id> <text>")

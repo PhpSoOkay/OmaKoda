@@ -4,8 +4,7 @@ app "koda" {
   // ── состояние ───────────────────────────────────────────────────────
   state open = "" persist          // id открытого чата, "" = список
   state draft = ""
-  state thinking = false
-  state busy = false               // отправлено, но воркер ещё не поднялся
+  state busy = false               // отправлено, воркер ещё не поднялся
   state newTitle = ""
   state creating = false
   state menu = ""                  // id чата с открытым меню
@@ -13,26 +12,35 @@ app "koda" {
 
   source now = clock every 10s
 
-  // Список чатов и лента открытого — командой: file() не принимает путь-значение.
-  source idx = cmd("koda-owl list") json timeout 15s
-  source view = cmd(open == "" ? "true" : "koda-owl view ${sh(open)}") json timeout 15s
+  // Список чатов.
+  source idx = cmd("koda-owl list") json every 5s timeout 15s
+
+  // Мгновенный канал: бэкенд пишет сюда каждый блок, file() обновляется сам.
+  source live = file("~/.local/share/koda-owl/current.json") json
+
+  // Запасной канал на случай, если current.json ещё не переключён.
+  source viewCmd = cmd(open == "" ? "true" : "koda-owl view ${sh(open)}") json every 5s timeout 15s
 
   let chats = sortBy(idx ?? [], c => -(c.updated ?? 0))
-  let blocks = reverse(view.blocks ?? [])
-  let running = busy || (view.running ?? false)
-  let title = open == "" ? "koda" : view.title ?? "koda"
+  let v = open == "" ? {} : (live.id ?? "") == open ? live : (viewCmd.id ?? "") == open ? viewCmd : {}
+  let blocks = reverse(v.blocks ?? [])
+  let running = busy || (v.running ?? false)
+  let title = open == "" ? "koda" : v.title ?? "koda"
 
   title: title
   back: open != ""
   onBack: { open = ""; menu = "" }
   edge: true
 
-  asset logo = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2Ij4KPHJlY3Qgd2lkdGg9IjI1NiIgaGVpZ2h0PSIyNTYiIHJ4PSI1NiIgZmlsbD0iIzI0MjgzQiIvPgo8cmVjdCB4PSI3MCIgeT0iNTgiIHdpZHRoPSIxMjgiIGhlaWdodD0iMTY0IiByeD0iMTQiIGZpbGw9IiMxNjE2MUUiIGZpbGwtb3BhY2l0eT0iMC41Ii8+CjxyZWN0IHg9IjY0IiB5PSI1MCIgd2lkdGg9IjEyOCIgaGVpZ2h0PSIxNjQiIHJ4PSIxNCIgZmlsbD0iI0Y0RTNBMSIvPgo8cGF0aCBkPSJNNjQgNjRhMTQgMTQgMCAwIDEgMTQtMWhhMTBhMTQgMTQgMCAwIDEgMTQgMXYxOEg2NHoiIGZpbGw9IiNFMEFGNjgiLz4KPHBhdGggZD0iTTg2IDExMmg4NE04NiAxNDBoODRNOCAxNjhoNTIiIHN0cm9rZT0iI0I4QTQ2QSIgc3Ryb2tlLXdpZHRoPSIxMCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjxwYXRoIGQ9Ik0xNjQgMTkybDI4IDQwLTI4IDQwIiBmaWxsPSIjN0FBM0Y3IiBmaWxsLW9wYWNpdHk9IjAuNyIvPgo8L3N2Zz4="
+  asset logo = base64"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2Ij4KPHJlY3Qgd2lkdGg9IjI1NiIgaGVpZ2h0PSIyNTYiIHJ4PSI1NiIgZmlsbD0iIzI0MjgzQiIvPgo8cmVjdCB4PSI3MCIgeT0iNTgiIHdpZHRoPSIxMjgiIGhlaWdodD0iMTY0IiByeD0iMTQiIGZpbGw9IiMxNjE2MUUiIGZpbGwtb3BhY2l0eT0iMC41Ii8+CjxyZWN0IHg9IjY0IiB5PSI1MCIgd2lkdGg9IjEyOCIgaGVpZ2h0PSIxNjQiIHJ4PSIxNCIgZmlsbD0iI0Y0RTNBMSIvPgo8cGF0aCBkPSJNNjQgNjRhMTQgMTQgMCAwIDEgMTQtMTRoMTAwYTE0IDE0IDAgMCAxIDE0IDE0djE4SDY0eiIgZmlsbD0iI0UwQUY2OCIvPgo8cGF0aCBkPSJNODYgMTEyaDg0TTg2IDE0MGg4NE04NiAxNjhoNTIiIHN0cm9rZT0iI0I4QTM2QSIgc3Ryb2tlLXdpZHRoPSIxMCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjxnIHRyYW5zZm9ybT0icm90YXRlKDQ1IDE3OCAxNjgpIj4KPHJlY3QgeD0iMTY0IiB5PSI4OCIgd2lkdGg9IjI4IiBoZWlnaHQ9IjEwNCIgcng9IjQiIGZpbGw9IiM3QUEyRjciLz4KPHJlY3QgeD0iMTY0IiB5PSI4OCIgd2lkdGg9IjEwIiBoZWlnaHQ9IjEwNCIgZmlsbD0iI0E5QzFGRiIvPgo8cmVjdCB4PSIxNjQiIHk9Ijc2IiB3aWR0aD0iMjgiIGhlaWdodD0iMTgiIHJ4PSI0IiBmaWxsPSIjRjc3NjhFIi8+CjxwYXRoIGQ9Ik0xNjQgMTkyaDI4bC0xNCAyNnoiIGZpbGw9IiNGMEQyQjAiLz4KPC9nPgo8L3N2Zz4="
   icon: logo
 
-  // Пока воркер не написал первый блок, крутим свой индикатор.
-  when running { thinking = true }
-  on view { if (view.running ?? false) == false { thinking = false; busy = false } }
+  // Воркер завершился — снимаем локальный «busy».
+  on live { if (live.running ?? false) == false { busy = false } }
+  // После перезапуска лаунчера открытый чат снова становится текущим.
+  on open first { if open != "" { run("koda-owl current ${sh(open)}") } }
+  // Страховка от залипшего busy, если отправка не дошла.
+  every 15s { busy = false }
 
   // ── список чатов ────────────────────────────────────────────────────
   if open == "" {
@@ -111,7 +119,7 @@ app "koda" {
             padding: [12, 10]
             radius: 8 * corners
             background: menu == c.id ? alpha(accent, 0.10) : transparent
-            onTap: { open = c.id; menu = "" }
+            onTap: { open = c.id; menu = ""; run("koda-owl current ${sh(c.id)}") }
             onLongPress: menu = menu == c.id ? "" : c.id
 
             Row {
@@ -183,6 +191,17 @@ app "koda" {
         padding: [12, 10, 12, 10]
         fill: width
 
+        // Индикатор первым: при reverse он оказывается под лентой.
+        if running {
+          Row {
+            gap: 8
+            align: center
+            fill: width
+            Text { text: "●"; color: accent }
+            Text { text: "koda работает…"; style: small; color: muted }
+          }
+        }
+
         if len(blocks) == 0 && !running {
           Column {
             gap: 6
@@ -194,6 +213,23 @@ app "koda" {
         }
 
         for b in blocks key b.id {
+          // Ответ: один пузырь на ход.
+          if b.kind == "content" && trim(b.text ?? "") != "" {
+            Row {
+              fill: width
+              justify: "start"
+              Column {
+                gap: 0
+                padding: [10, 7]
+                radius: 12 * corners
+                background: alpha(surface, 0.7)
+                fill: width
+                Text { text: b.text ?? ""; color: foreground }
+              }
+            }
+          }
+
+          // Вопрос пользователя.
           if b.kind == "user" {
             Row {
               fill: width
@@ -209,22 +245,8 @@ app "koda" {
             }
           }
 
-          if b.kind == "content" {
-            Row {
-              fill: width
-              justify: "start"
-              Column {
-                gap: 0
-                padding: [10, 7]
-                radius: 12 * corners
-                background: alpha(surface, 0.7)
-                fill: width
-                Text { text: b.text ?? ""; color: foreground }
-              }
-            }
-          }
-
-          if b.kind == "thought" {
+          // Рассуждения: комментарий без пузыря.
+          if b.kind == "thought" && trim(b.text ?? "") != "" {
             Row {
               gap: 6
               align: top
@@ -237,11 +259,12 @@ app "koda" {
                 color: muted
                 italic: true
                 weight: 1
-                maxLines: 8
+                maxLines: 16
               }
             }
           }
 
+          // Действия: строка-комментарий.
           if b.kind == "tool" {
             Row {
               gap: 6
@@ -271,19 +294,9 @@ app "koda" {
             Text { text: b.text ?? ""; style: small; color: muted; fill: width }
           }
         }
-
-        if thinking && running {
-          Row {
-            gap: 8
-            align: center
-            fill: width
-            Text { text: "•"; color: accent }
-            Text { text: view.status == "thinking" ? "koda думает…" : "отвечает…"; style: small; color: muted }
-          }
-        }
       }
 
-      // нижняя панель: остановка / ошибка / поле ввода
+      // нижняя панель: ошибка / поле ввода
       if err != "" {
         Row {
           gap: 8
@@ -323,7 +336,6 @@ app "koda" {
           onSubmit: {
             if !running && trim(value) != "" {
               busy = true
-              thinking = true
               run("koda-owl send ${sh(open)} ${sh(value)}")
             }
           }
@@ -337,7 +349,6 @@ app "koda" {
             padding: [8, 6]
             onTap: {
               busy = true
-              thinking = true
               run("koda-owl send ${sh(open)} ${sh(draft)}")
               draft = ""
             }
