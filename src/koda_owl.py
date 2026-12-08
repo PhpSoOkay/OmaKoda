@@ -34,6 +34,7 @@ DEFAULT_MODELS = ["koda-base", "koda-pro"]
 MAX_VIEW_BLOCKS = 200        # блоков в view.json
 LIVE_BLOCKS = 60             # блоков в current.json (его читает OWL)
 LIVE_TEXT = 4000             # символов на текстовый блок в current.json
+MAX_SPANS = 600              # фрагментов разметки на ответ
 HISTORY_PAIRS = 20           # пар реплик в контекст чата
 HISTORY_MAX_CHARS = 14000    # общий лимит символов истории чата
 SCOPE_TURNS = 15             # чужих ходов в общий контекст области
@@ -326,6 +327,159 @@ def normalize_blocks(blocks: list) -> list:
     return out
 
 
+# ── markdown → spans ──────────────────────────────────────────────────
+# OWL не умеет рендерить markdown, но у Text есть `spans` — текст по частям,
+# где каждая часть со своим стилем (owl 10). Цвет в span — токен темы,
+# из JSON его не передать, поэтому используем только темонезависимые
+# признаки: bold, italic, font: mono, fontSize.
+
+_MD_INLINE = re.compile(
+    r"`[^`\n]+`"                 # инлайн-код
+    r"|\*\*[^*\n]+\*\*"          # **жирный**
+    r"|__[^_\n]+__"              # __жирный__
+    r"|~~[^~\n]+~~"              # ~~зачёркнутый~~
+    r"|\*[^*\n]+\*"              # *курсив*
+    r"|_[^_\n]+_"                # _курсив_
+    r"|\[[^\]\n]+\]\([^)\n]+\)"  # [текст](ссылка)
+)
+
+
+def _span(text: str, style: dict) -> dict:
+    """Один фрагмент: text + непустые стилевые атрибуты."""
+    s = {"text": text}
+    for k in ("bold", "italic", "font", "fontSize", "fontWeight"):
+        if style.get(k):
+            s[k] = style[k]
+    return s
+
+
+def _inline(text: str, base: dict) -> list:
+    """Разбирает инлайн-разметку строки в spans; base — стиль всей строки."""
+    out = []
+    pos = 0
+    for m in _MD_INLINE.finditer(text):
+        if m.start() > pos:
+            out.append(_span(text[pos:m.start()], base))
+        tok = m.group(0)
+        if tok.startswith("`"):
+            out.append(_span(tok[1:-1], {**base, "font": "mono"}))
+        elif tok.startswith("**") or tok.startswith("__"):
+            out.append(_span(tok[2:-2], {**base, "bold": True}))
+        elif tok.startswith("~~"):
+            out.append(_span(tok[2:-2], {**base, "italic": True}))
+        elif tok.startswith("["):
+            mm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
+            label, url = mm.group(1), mm.group(2)
+            out.append(_span(label, {**base, "italic": True}))
+            if url and url != label:
+                out.append(_span(f" ({url})", {**base, "italic": True}))
+        else:  # *курсив* или _курсив_
+            out.append(_span(tok[1:-1], {**base, "italic": True}))
+        pos = m.end()
+    if pos < len(text):
+        out.append(_span(text[pos:], base))
+    return out
+
+
+def _merge_spans(spans: list) -> list:
+    """Склеивает соседние фрагменты с одинаковым стилем — меньше объёма."""
+    out = []
+    for s in spans:
+        if out:
+            prev = out[-1]
+            if {k: v for k, v in prev.items() if k != "text"} == \
+               {k: v for k, v in s.items() if k != "text"}:
+                out[-1] = {**prev, "text": prev["text"] + s["text"]}
+                continue
+        out.append(s)
+    return out
+
+
+def md_to_spans(text: str) -> list:
+    """Markdown → spans для OWL. Заголовки, списки, цитаты, код, инлайн."""
+    if not str(text).strip():
+        return []
+    lines = str(text).split("\n")
+    spans = []
+    in_code = False
+
+    def newline(i):
+        if i < len(lines) - 1:
+            spans.append(_span("\n", {}))
+
+    for i, ln in enumerate(lines):
+        stripped = ln.strip()
+
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_code = not in_code
+            continue
+        if in_code:
+            spans.append(_span("  " + ln if ln else " ", {"font": "mono"}))
+            newline(i)
+            continue
+
+        if stripped == "":
+            # OWL не рисует пустую строку из чистых "\n\n": в пустую строку
+            # ставим пробел, иначе абзацы слипаются в одну простыню.
+            spans.append(_span(" \n", {}))
+            continue
+
+        hm = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if hm:
+            size = {1: 20, 2: 18, 3: 16}.get(len(hm.group(1)), 15)
+            spans += _inline(hm.group(2), {"bold": True, "fontSize": size})
+            newline(i)
+            continue
+
+        if stripped.startswith(">"):
+            spans.append(_span("  ", {}))
+            spans += _inline(re.sub(r"^\s*>\s?", "", ln), {"italic": True})
+            newline(i)
+            continue
+
+        lm = re.match(r"^\s*[-*+]\s+(.*)$", ln)
+        if lm:
+            spans.append(_span("  • ", {}))
+            spans += _inline(lm.group(1), {})
+            newline(i)
+            continue
+
+        nm = re.match(r"^\s*(\d+\.)\s+(.*)$", ln)
+        if nm:
+            spans.append(_span("  " + nm.group(1) + " ", {}))
+            spans += _inline(nm.group(2), {})
+            newline(i)
+            continue
+
+        spans += _inline(ln, {})
+        newline(i)
+
+    # не более двух пустых строк подряд
+    collapsed = []
+    blanks = 0
+    for s in spans:
+        if s["text"] in ("\n", " \n") and len(s) == 1:
+            blanks += 1
+            if blanks > 2:
+                continue
+        else:
+            blanks = 0
+        collapsed.append(s)
+
+    merged = _merge_spans(collapsed)
+    return merged[:MAX_SPANS]
+
+
+def _add_spans(blocks: list) -> list:
+    """Для content-блоков прикладывает spans из markdown (не трогая text)."""
+    for b in blocks:
+        if b.get("kind") == "content" and str(b.get("text", "")).strip():
+            spans = md_to_spans(b.get("text", ""))
+            if spans:
+                b["spans"] = spans
+    return blocks
+
+
 # ── индекс чатов ───────────────────────────────────────────────────────
 
 def index_path() -> Path:
@@ -378,7 +532,7 @@ def _compact(view: dict) -> dict:
             if isinstance(val, str) and len(val) > LIVE_TEXT:
                 b[key] = val[:LIVE_TEXT] + "…"
         out.append(b)
-    v["blocks"] = out
+    v["blocks"] = _add_spans(out)
     return v
 
 def _sync_current(chat_id: str, view: dict) -> None:
@@ -517,7 +671,13 @@ def cmd_rename(chat_id: str, title: str) -> dict:
 def cmd_view(chat_id: str) -> dict:
     view = load_json(chat_dir(chat_id) / "view.json", {}) or {}
     if view:
-        view["blocks"] = normalize_blocks(view.get("blocks") or [])
+        # Воркер умер, а running залип — сбрасываем при чтении.
+        if view.get("running") and not worker_pid(chat_dir(chat_id)):
+            _patch_view(chat_id, status="idle", running=False)
+            index_upsert(chat_id, status="idle")
+            view["running"] = False
+            view["status"] = "idle"
+        view["blocks"] = _add_spans(normalize_blocks(view.get("blocks") or []))
         meta = load_json(chat_dir(chat_id) / "meta.json", {}) or {}
         if not view.get("project"):
             view["project"] = meta.get("project", "")
@@ -807,6 +967,22 @@ def _emit(cmd: str, result) -> None:
     print(json.dumps(result, ensure_ascii=False))
 
 
+# Команды и минимальное число argv. Без проверки отсутствующий id чата даёт
+# IndexError с трейсбеком (OWL зовёт `view` каждые 5 с и парсит stdout).
+NEEDS = {
+    "project-delete": (2, "usage: koda-owl project-delete <имя>"),
+    "current": (2, "usage: koda-owl current <chat_id>"),
+    "send": (3, "usage: koda-owl send <chat_id> <text>"),
+    "model": (3, "usage: koda-owl model <chat_id> <модель>"),
+    "stop": (2, "usage: koda-owl stop <chat_id>"),
+    "delete": (2, "usage: koda-owl delete <chat_id>"),
+    "rename": (2, "usage: koda-owl rename <chat_id> [<заголовок>]"),
+    "view": (2, "usage: koda-owl view <chat_id>"),
+    "history": (2, "usage: koda-owl history <chat_id>"),
+    "worker": (2, "usage: koda-owl worker <chat_id>"),
+}
+
+
 def main() -> None:
     args = sys.argv[1:]
     if not args:
@@ -814,6 +990,8 @@ def main() -> None:
         sys.exit(1)
 
     cmd = args[0]
+    if cmd in NEEDS and len(args) < NEEDS[cmd][0]:
+        sys.exit(NEEDS[cmd][1])
 
     if cmd == "new":
         title = args[1] if len(args) > 1 else ""
@@ -824,26 +1002,18 @@ def main() -> None:
     elif cmd == "projects":
         _emit(cmd, cmd_projects())
     elif cmd == "project-delete":
-        if len(args) < 2:
-            sys.exit("usage: koda-owl project-delete <имя>")
         _emit(cmd, cmd_project_delete(args[1]))
     elif cmd == "models":
         _emit(cmd, cmd_models())
     elif cmd == "model":
-        if len(args) < 3:
-            sys.exit("usage: koda-owl model <chat_id> <модель>")
         _emit(cmd, cmd_model(args[1], args[2]))
     elif cmd == "context":
         _emit(cmd, cmd_context(args[1] if len(args) > 1 else ""))
     elif cmd == "context-clear":
         _emit(cmd, cmd_context_clear(args[1] if len(args) > 1 else ""))
     elif cmd == "current":
-        if len(args) < 2:
-            sys.exit("usage: koda-owl current <chat_id>")
         _emit(cmd, cmd_current(args[1]))
     elif cmd == "send":
-        if len(args) < 3:
-            sys.exit("usage: koda-owl send <chat_id> <text>")
         _emit(cmd, cmd_send(args[1], args[2]))
     elif cmd == "stop":
         _emit(cmd, cmd_stop(args[1]))

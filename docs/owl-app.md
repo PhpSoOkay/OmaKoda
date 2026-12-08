@@ -64,7 +64,8 @@ chats    = sortBy(idx, по убыванию updated)
 projects = projs
 q        = lower(trim(query))
 shown    = chats, отфильтрованные по chatFilter и q (title / preview / project)
-v        = live, если live.id == open; иначе viewCmd, если viewCmd.id == open; иначе {}
+oid      = open ?? ""           // persist ещё не прочитан — open может быть null
+v        = live, если live.id == oid; иначе viewCmd, если viewCmd.id == oid; иначе {}
 blocks   = reverse(v.blocks)     // лента снизу вверх (reverse: true)
 running  = busy || v.running
 title    = "koda" в списке, иначе заголовок чата
@@ -114,7 +115,7 @@ metrics  = есть что показать из токенов/времени �
   | kind | вид |
   |---|---|
   | `user` | пузырь справа, фон `alpha(accent, 0.18)` |
-  | `content` | пузырь слева, фон `alpha(surface, 0.7)`, один на ход |
+  | `content` | пузырь слева, фон `alpha(surface, 0.7)`, один на ход, `md_to_spans()` парсит markdown в spans (жирный, курсив, инлайн-код, заголовки, списки, цитаты, блоки кода) |
   | `thought` | 💭 + курсив `muted`, **без пузыря**; тап разворачивает до 1000 строк, по умолчанию 3 |
   | `tool` | ⚙/✓/✕ + имя + команда; тап разворачивает `display` (результат инструмента) |
   | `error` | ⚠ + красный текст |
@@ -136,13 +137,19 @@ metrics  = есть что показать из токенов/времени �
   отсюда `current.json`.
 - `cmd()` не чаще раза в секунду; для реального времени только `file()`.
 - `null != ""` истинно, поэтому поля из старых чатов проверяются как
-  `(c.project ?? "") != ""` — иначе рисовался пустой бейдж «▸ …».
+  `(c.project ?? "") != ""` — иначе рисовался пустой бейдж «▸ …». То же с `open`:
+  до чтения `persist` он `null`, и `open == ""` ложно — отсюда `oid = open ?? ""`,
+  иначе `viewCmd` подставляет пустой id и `koda-owl view` падает.
 - `run(...)` обрывается через 30 с, поэтому долгий ход уходит в detached-воркер.
 - В OWL нет пользовательских функций — повторяющиеся выражения пишутся целиком
   или через `component`.
 - `Popup` должен иметь `onDismiss`, иначе не закроется.
 - `Progress`/`Ring`/`Slider` теряют размер при `fill`/`weight` — давать `height`.
 - `reverse: true` у `Column` меняет порядок: первый элемент — внизу.
+- В `spans` пустая строка не рисуется: `"\n\n"` даёт только перенос, без
+  интервала (в `text` — рисуется). Пробел или `U+00A0` в пустой строке не
+  помогают. Абзацы в ответе модели поэтому идут впритык — форматирование слов
+  (жирный, курсив, моно) от этого не страдает.
 
 ## Иконка
 
@@ -156,6 +163,7 @@ SVG в base64 в `asset logo`, блокнот с карандашом на тё�
 cd ~/.config/omalauncher/widgets
 owl-check koda-chat.owl        # компиляция + PNG превью
 owl-send koda-chat.owl set open ""            # сбросить экран
+owl-send koda-chat.owl set open <chat_id>     # открыть ленту (видно markdown)
 owl-send koda-chat.owl set creating true      # показать форму
 owl-send koda-chat.owl set menu <chat_id>     # показать меню чата
 owl-send koda-chat.owl set modelMenu true     # показать выбор модели

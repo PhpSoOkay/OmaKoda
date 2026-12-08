@@ -3,12 +3,20 @@
 ## Требования
 
 - Omalauncher (OWL 24+; проверено на 30) с установленным Linux (Arch Linux ARM в proot)
+- Node.js и npm — для установки Koda CLI: `npm i -g @kodadev/koda-cli`
 - Koda CLI 2.1.0 в `PATH` (`koda`), авторизованный
-- Python 3.8+ (стандартная библиотека; проверено на 3.14)
+- Python 3.8+ (только стандартная библиотека; проверено на 3.14)
+
+Сторонних Python-пакетов приложение не использует: бэкенд работает на stdlib.
+Node.js нужен только для установки/обновления Koda CLI, сам OmaKoda его не вызывает.
 
 ## Установка
 
 ```bash
+# Koda CLI (если ещё не установлен) и авторизация
+npm i -g @kodadev/koda-cli
+koda
+
 git clone https://github.com/PhpSoOkay/OmaKoda.git ~/projects/omaKoda
 cd ~/projects/omaKoda
 

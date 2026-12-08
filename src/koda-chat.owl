@@ -37,7 +37,9 @@ app "koda" {
   source live = file("~/.local/share/koda-owl/current.json") json
 
   // Запасной канал на случай, если current.json ещё не переключён.
-  source viewCmd = cmd(open == "" ? "true" : "koda-owl view ${sh(open)}") json every 5s timeout 15s
+  // `?? ""` нужен на первой секунде: persist ещё не прочитан, open == null,
+  // а null != "" — иначе подставился бы пустой id и viewCmd падал.
+  source viewCmd = cmd((open ?? "") == "" ? "true" : "koda-owl view ${sh(open)}") json every 5s timeout 15s
 
   let chats = sortBy(idx ?? [], c => -(c.updated ?? 0))
   let projects = projs ?? []
@@ -50,14 +52,16 @@ app "koda" {
       : (c.project ?? "") == "") &&
     (q == "" ? true
       : contains(lower(c.title ?? ""), q) || contains(lower(c.preview ?? ""), q) || contains(lower(c.project ?? ""), q)))
-  let v = open == "" ? {} : (live.id ?? "") == open ? live : (viewCmd.id ?? "") == open ? viewCmd : {}
+  // persist ещё не прочитан — open может быть null, а null != "".
+  let oid = open ?? ""
+  let v = oid == "" ? {} : (live.id ?? "") == oid ? live : (viewCmd.id ?? "") == oid ? viewCmd : {}
   let blocks = reverse(v.blocks ?? [])
   let running = busy || (v.running ?? false)
-  let title = open == "" ? "koda" : v.title ?? "koda"
+  let title = oid == "" ? "koda" : v.title ?? "koda"
   let metrics = (v.tokens ?? 0) > 0 || (v.elapsed ?? 0) > 0
 
   title: title
-  back: open != ""
+  back: oid != ""
   onBack: { open = ""; menu = ""; query = ""; chatFilter = ""; openTool = ""; openThought = "" }
   edge: true
 
@@ -83,7 +87,7 @@ app "koda" {
   }
 
   // ── список чатов ────────────────────────────────────────────────────
-  if open == "" {
+  if oid == "" {
     Column {
       gap: 0
       padding: [12, 0, 12, 0]
@@ -560,7 +564,10 @@ app "koda" {
                 radius: 12 * corners
                 background: alpha(surface, 0.7)
                 fill: width
-                Text { text: b.text ?? ""; color: foreground }
+                Text {
+                  spans: len(b.spans ?? []) > 0 ? b.spans : [b.text ?? ""]
+                  color: foreground
+                }
               }
             }
           }
